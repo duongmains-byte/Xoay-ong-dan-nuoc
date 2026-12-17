@@ -1,0 +1,3262 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <script src="https://www.youtube.com/game_api/v1"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Xoay Ống Dẫn Nước</title>
+  <style>
+    :root {
+      --sat: env(safe-area-inset-top, 0px);
+      --sab: env(safe-area-inset-bottom, 0px);
+      --sal: env(safe-area-inset-left, 0px);
+      --sar: env(safe-area-inset-right, 0px);
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #071322;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      overscroll-behavior: none;
+    }
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #safeProbe {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0;
+      height: 0;
+      padding-top: var(--sat);
+      padding-bottom: var(--sab);
+      padding-left: var(--sal);
+      padding-right: var(--sar);
+      visibility: hidden;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" role="application" aria-label="Xoay Ống Dẫn Nước"></canvas>
+  <div id="safeProbe" aria-hidden="true"></div>
+  <script>
+  (function () {
+    'use strict';
+
+    // =========================================================================
+    // 1. YOUTUBE PLAYABLES ENVIRONMENT & STORAGE BRIDGE
+    // =========================================================================
+    const isPlayables = (typeof ytgame !== 'undefined' && ytgame.IN_PLAYABLES_ENV === true);
+    const LOCAL_STORAGE_KEY = 'xoay_ong_dan_nuoc_save_v1';
+    const TOTAL_LEVELS = 30;
+
+    let isDataLoaded = false;
+    let isReady = false;
+    let isSystemPaused = false;
+    let systemAudioEnabled = true;
+
+    const savedData = {
+      highScore: 0,
+      unlockedLevel: 1,
+      levelStars: {},
+      soundEnabled: true
+    };
+
+    function sanitizeSavedData(raw) {
+      if (!raw || typeof raw !== 'object') return;
+      const hs = Number(raw.highScore);
+      savedData.highScore = Number.isFinite(hs) && hs >= 0 ? Math.floor(hs) : 0;
+
+      const ul = Number(raw.unlockedLevel);
+      savedData.unlockedLevel = Number.isFinite(ul)
+        ? Math.max(1, Math.min(TOTAL_LEVELS, Math.floor(ul)))
+        : 1;
+
+      const cleanStars = {};
+      if (raw.levelStars && typeof raw.levelStars === 'object') {
+        for (let lv = 1; lv <= TOTAL_LEVELS; lv++) {
+          const val = Number(raw.levelStars[String(lv)]);
+          if (Number.isFinite(val) && val >= 1 && val <= 3) {
+            cleanStars[String(lv)] = Math.floor(val);
+          }
+        }
+      }
+      savedData.levelStars = cleanStars;
+
+      if (typeof raw.soundEnabled === 'boolean') {
+        savedData.soundEnabled = raw.soundEnabled;
+      }
+    }
+
+    async function loadData() {
+      try {
+        let jsonStr = '';
+        if (isPlayables && ytgame.game && typeof ytgame.game.loadData === 'function') {
+          jsonStr = await ytgame.game.loadData();
+        } else {
+          try {
+            jsonStr = window.localStorage.getItem(LOCAL_STORAGE_KEY) || '';
+          } catch (err) {
+            jsonStr = '';
+          }
+        }
+        if (typeof jsonStr === 'string' && jsonStr.trim().length > 0) {
+          const parsed = JSON.parse(jsonStr);
+          sanitizeSavedData(parsed);
+        }
+      } catch (err) {
+        // Safely retain defaults if storage string is empty or invalid
+      }
+      isDataLoaded = true;
+    }
+
+    async function saveData() {
+      if (!isDataLoaded) return;
+      const payloadObj = {
+        highScore: Math.floor(savedData.highScore),
+        unlockedLevel: Math.max(1, Math.min(TOTAL_LEVELS, Math.floor(savedData.unlockedLevel))),
+        levelStars: savedData.levelStars,
+        soundEnabled: Boolean(savedData.soundEnabled)
+      };
+      const jsonStr = JSON.stringify(payloadObj);
+      try {
+        if (isPlayables && ytgame.game && typeof ytgame.game.saveData === 'function') {
+          await ytgame.game.saveData(jsonStr);
+        } else {
+          window.localStorage.setItem(LOCAL_STORAGE_KEY, jsonStr);
+        }
+      } catch (err) {
+        // Ignore storage write errors gracefully
+      }
+    }
+
+    function sendHighScoreIfNeeded(newTotalScore) {
+      const intScore = Math.max(0, Math.floor(newTotalScore));
+      if (intScore > savedData.highScore) {
+        savedData.highScore = intScore;
+        saveData();
+        if (isPlayables && ytgame.engagement && typeof ytgame.engagement.sendScore === 'function') {
+          try {
+            ytgame.engagement.sendScore({ value: savedData.highScore });
+          } catch (err) {}
+        }
+        return true;
+      }
+      saveData();
+      return false;
+    }
+
+    // =========================================================================
+    // 2. PROCEDURAL WEB AUDIO SYNTHESIZER
+    // =========================================================================
+    let audioCtx = null;
+    let masterGain = null;
+
+    function isAudioEffective() {
+      return Boolean(systemAudioEnabled && savedData.soundEnabled && !isSystemPaused);
+    }
+
+    function initAudioContext() {
+      if (audioCtx) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      try {
+        audioCtx = new AudioCtx();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = isAudioEffective() ? 0.55 : 0;
+        masterGain.connect(audioCtx.destination);
+      } catch (err) {
+        audioCtx = null;
+        masterGain = null;
+      }
+    }
+
+    function syncAudioState() {
+      if (!audioCtx || !masterGain) return;
+      const effective = isAudioEffective();
+      try {
+        masterGain.gain.setValueAtTime(effective ? 0.55 : 0, audioCtx.currentTime);
+      } catch (err) {
+        masterGain.gain.value = effective ? 0.55 : 0;
+      }
+      if (!isSystemPaused && effective && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(function () {});
+      }
+    }
+
+    function unlockAudioOnGesture() {
+      if (isSystemPaused) return;
+      initAudioContext();
+      if (!audioCtx) return;
+      if (isAudioEffective() && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(function () {});
+      }
+      syncAudioState();
+    }
+
+    function playTone(freqStart, freqEnd, duration, type, volume, delayOffset) {
+      if (!audioCtx || !masterGain || !isAudioEffective() || audioCtx.state !== 'running') return;
+      const now = audioCtx.currentTime + (delayOffset || 0);
+      try {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type || 'sine';
+        osc.frequency.setValueAtTime(freqStart, now);
+        if (freqEnd !== freqStart) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
+        }
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(volume, now + Math.min(0.012, duration * 0.25));
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+        osc.connect(gain);
+        gain.connect(masterGain);
+        osc.start(now);
+        osc.stop(now + duration + 0.02);
+      } catch (err) {}
+    }
+
+    function playButtonClick() {
+      playTone(680, 480, 0.045, 'sine', 0.22, 0);
+    }
+
+    function playRotateSound() {
+      playTone(460, 210, 0.06, 'triangle', 0.32, 0);
+      playTone(980, 520, 0.032, 'sine', 0.16, 0.012);
+    }
+
+    function playLockedClank() {
+      playTone(165, 95, 0.075, 'sawtooth', 0.2, 0);
+      playTone(120, 75, 0.065, 'triangle', 0.22, 0.02);
+    }
+
+    function playWaterFlowSound(newlyConnectedCount) {
+      const pitchBoost = Math.min(320, newlyConnectedCount * 42);
+      playTone(360 + pitchBoost * 0.5, 680 + pitchBoost, 0.11, 'sine', 0.18, 0.02);
+      playTone(540 + pitchBoost * 0.4, 920 + pitchBoost, 0.09, 'sine', 0.1, 0.06);
+    }
+
+    function playStarSound(index) {
+      const notes = [587.33, 739.99, 880.0];
+      const f = notes[Math.min(2, index)];
+      playTone(f, f * 1.02, 0.18, 'triangle', 0.28, 0);
+      playTone(f * 2, f * 2, 0.14, 'sine', 0.12, 0.02);
+    }
+
+    function playWinFanfare() {
+      const chord = [523.25, 659.25, 783.99, 1046.5];
+      for (let i = 0; i < chord.length; i++) {
+        playTone(chord[i], chord[i] * 1.01, 0.26, 'triangle', 0.26, i * 0.075);
+        playTone(chord[i] * 1.5, chord[i] * 1.5, 0.18, 'sine', 0.1, i * 0.075 + 0.02);
+      }
+    }
+
+    // =========================================================================
+    // 3. PIPE DEFINITIONS, SEEDED PRNG & 30-LEVEL STEINER-TREE GENERATOR
+    // =========================================================================
+    const DIR_TOP = 1;
+    const DIR_RIGHT = 2;
+    const DIR_BOTTOM = 4;
+    const DIR_LEFT = 8;
+
+    const DIRS = [
+      { bit: DIR_TOP, opp: DIR_BOTTOM, dx: 0, dy: -1 },
+      { bit: DIR_RIGHT, opp: DIR_LEFT, dx: 1, dy: 0 },
+      { bit: DIR_BOTTOM, opp: DIR_TOP, dx: 0, dy: 1 },
+      { bit: DIR_LEFT, opp: DIR_RIGHT, dx: -1, dy: 0 }
+    ];
+
+    const BASE_MASKS = {
+      STRAIGHT: DIR_TOP | DIR_BOTTOM,
+      ELBOW: DIR_TOP | DIR_RIGHT,
+      TEE: DIR_TOP | DIR_RIGHT | DIR_LEFT,
+      CROSS: DIR_TOP | DIR_RIGHT | DIR_BOTTOM | DIR_LEFT
+    };
+
+    function rotateMask(mask, steps) {
+      let m = mask;
+      const s = ((steps % 4) + 4) % 4;
+      for (let i = 0; i < s; i++) {
+        m = ((m & 1) ? 2 : 0) | ((m & 2) ? 4 : 0) | ((m & 4) ? 8 : 0) | ((m & 8) ? 1 : 0);
+      }
+      return m;
+    }
+
+    function popcount4(mask) {
+      return ((mask & 1) ? 1 : 0) + ((mask & 2) ? 1 : 0) + ((mask & 4) ? 1 : 0) + ((mask & 8) ? 1 : 0);
+    }
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function getTileMask(tile) {
+      if (tile.type === 'EMPTY' || tile.type === 'BLOCK') return 0;
+      if (tile.type === 'SOURCE' || tile.type === 'TARGET') return tile.fixedMask;
+      return rotateMask(tile.baseMask, tile.rot);
+    }
+
+    function computeWaterFlow(grid, spawnSplashes) {
+      const h = grid.length;
+      const w = grid[0].length;
+      const prevWater = [];
+
+      for (let y = 0; y < h; y++) {
+        prevWater[y] = [];
+        for (let x = 0; x < w; x++) {
+          const t = grid[y][x];
+          prevWater[y][x] = t.water;
+          t.water = false;
+          t.bfsDist = 999;
+        }
+      }
+
+      const queue = [];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (grid[y][x].type === 'SOURCE') {
+            grid[y][x].water = true;
+            grid[y][x].bfsDist = 0;
+            queue.push({ x: x, y: y, dist: 0 });
+          }
+        }
+      }
+
+      let head = 0;
+      let newlyWatered = 0;
+      const newlyWateredCoords = [];
+
+      while (head < queue.length) {
+        const curr = queue[head++];
+        const currTile = grid[curr.y][curr.x];
+        const currMask = getTileMask(currTile);
+
+        for (let i = 0; i < 4; i++) {
+          const d = DIRS[i];
+          if ((currMask & d.bit) === 0) continue;
+          const nx = curr.x + d.dx;
+          const ny = curr.y + d.dy;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const nb = grid[ny][nx];
+          if (nb.type === 'EMPTY' || nb.type === 'BLOCK') continue;
+          const nbMask = getTileMask(nb);
+          if ((nbMask & d.opp) === 0) continue;
+          const ndist = curr.dist + 1;
+          if (ndist < nb.bfsDist) {
+            nb.water = true;
+            nb.bfsDist = ndist;
+            if (!prevWater[ny][nx]) {
+              newlyWatered++;
+              nb.waterDelay = Math.min(0.28, Math.max(0, (ndist - 1) * 0.03));
+              newlyWateredCoords.push({ x: nx, y: ny });
+            }
+            queue.push({ x: nx, y: ny, dist: ndist });
+          }
+        }
+      }
+
+      let totalTargets = 0;
+      let wateredTargets = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const t = grid[y][x];
+          if (!t.water) {
+            t.waterDelay = 0;
+          }
+          if (t.type === 'TARGET') {
+            totalTargets++;
+            if (t.water) wateredTargets++;
+          }
+        }
+      }
+
+      if (spawnSplashes && newlyWateredCoords.length > 0) {
+        const pad = Math.max(8, Math.floor(layout.boardSize * 0.025));
+        for (let i = 0; i < Math.min(10, newlyWateredCoords.length); i++) {
+          const c = newlyWateredCoords[i];
+          const cx = layout.boardX + pad + (c.x + 0.5) * layout.tileSize;
+          const cy = layout.boardY + pad + (c.y + 0.5) * layout.tileSize;
+          for (let p = 0; p < 4; p++) {
+            const ang = Math.random() * Math.PI * 2;
+            const spd = 28 + Math.random() * 55;
+            state.waterSplashes.push({
+              x: cx,
+              y: cy,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              r: 2 + Math.random() * 2.5,
+              life: 0.35 + Math.random() * 0.2
+            });
+          }
+        }
+      }
+
+      return {
+        won: totalTargets > 0 && wateredTargets === totalTargets,
+        totalTargets: totalTargets,
+        wateredTargets: wateredTargets,
+        newlyWatered: newlyWatered
+      };
+    }
+
+    function getLevelSpec(levelNum) {
+      let size = 4;
+      if (levelNum >= 5 && levelNum <= 12) size = 5;
+      else if (levelNum >= 13 && levelNum <= 22) size = 6;
+      else if (levelNum >= 23) size = 7;
+
+      const twoTargets = (
+        levelNum === 10 || levelNum === 14 || levelNum === 18 ||
+        levelNum === 22 || levelNum === 26 || levelNum === 28 || levelNum === 30
+      );
+      const numTargets = twoTargets ? 2 : 1;
+
+      let blocks = 0;
+      if (levelNum === 2) blocks = 1;
+      else if (levelNum >= 3 && levelNum <= 4) blocks = 2;
+      else if (levelNum >= 5 && levelNum <= 8) blocks = 3;
+      else if (levelNum >= 9 && levelNum <= 12) blocks = 4;
+      else if (levelNum >= 13 && levelNum <= 17) blocks = 5;
+      else if (levelNum >= 18 && levelNum <= 22) blocks = 6;
+      else if (levelNum >= 23 && levelNum <= 26) blocks = 7;
+      else if (levelNum >= 27) blocks = 8;
+
+      let lockedCount = 0;
+      if (levelNum >= 15 && levelNum <= 18) lockedCount = 1;
+      else if (levelNum >= 19 && levelNum <= 22) lockedCount = 2;
+      else if (levelNum >= 23 && levelNum <= 26) lockedCount = 3;
+      else if (levelNum >= 27) lockedCount = 4;
+
+      const teeChance = levelNum < 5 ? 0 : Math.min(0.32, 0.14 + (levelNum - 5) * 0.008);
+      const minPathFrac = size === 4 ? 0.5 : (size === 5 ? 0.46 : (size === 6 ? 0.44 : 0.42));
+
+      return {
+        level: levelNum,
+        size: size,
+        numTargets: numTargets,
+        blocks: blocks,
+        lockedCount: lockedCount,
+        teeChance: teeChance,
+        minPathLen: Math.max(5, Math.floor(size * size * minPathFrac))
+      };
+    }
+
+    function createEmptyTile(x, y) {
+      return {
+        x: x,
+        y: y,
+        type: 'EMPTY',
+        baseMask: 0,
+        fixedMask: 0,
+        requiredMask: 0,
+        rot: 0,
+        solvedRot: 0,
+        locked: false,
+        onSolution: false,
+        visualAngle: 0,
+        startAngle: 0,
+        targetAngle: 0,
+        rotTimer: 1,
+        rotDuration: 0.14,
+        water: false,
+        bfsDist: 999,
+        waterProgress: 0,
+        waterDelay: 0,
+        tankFill: 0,
+        lockedShake: 0
+      };
+    }
+
+    // BFS reachability check ensuring startCell can reach all Targets without traversing through Targets
+    function canReachTargets(size, startCell, sourcePos, targets, blocked) {
+      const vis = [];
+      for (let y = 0; y < size; y++) {
+        vis[y] = [];
+        for (let x = 0; x < size; x++) vis[y][x] = false;
+      }
+      const targetLookup = {};
+      for (let i = 0; i < targets.length; i++) {
+        targetLookup[targets[i].x + ',' + targets[i].y] = true;
+      }
+
+      if (blocked[startCell.y][startCell.x] || targetLookup[startCell.x + ',' + startCell.y]) {
+        return false;
+      }
+
+      const q = [startCell];
+      vis[startCell.y][startCell.x] = true;
+      let head = 0;
+      let foundTargets = 0;
+
+      while (head < q.length) {
+        const c = q[head++];
+        for (let i = 0; i < 4; i++) {
+          const nx = c.x + DIRS[i].dx;
+          const ny = c.y + DIRS[i].dy;
+          if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+          if (vis[ny][nx] || blocked[ny][nx]) continue;
+          if (nx === sourcePos.x && ny === sourcePos.y) continue;
+          vis[ny][nx] = true;
+          if (targetLookup[nx + ',' + ny]) {
+            foundTargets++;
+          } else {
+            q.push({ x: nx, y: ny });
+          }
+        }
+      }
+      return foundTargets === targets.length;
+    }
+
+    // Randomized DFS Spanning Tree + Steiner Leaf Pruning (guaranteed 100% connected!)
+    function carveSteinerTree(size, sourcePos, startCell, targets, blocked, rng) {
+      const vis = [];
+      const adjMask = [];
+      for (let y = 0; y < size; y++) {
+        vis[y] = [];
+        adjMask[y] = [];
+        for (let x = 0; x < size; x++) {
+          vis[y][x] = false;
+          adjMask[y][x] = 0;
+        }
+      }
+
+      const targetLookup = {};
+      for (let i = 0; i < targets.length; i++) {
+        targetLookup[targets[i].x + ',' + targets[i].y] = true;
+      }
+
+      function addEdge(ax, ay, bx, by) {
+        const dx = bx - ax;
+        const dy = by - ay;
+        let bitA = 0;
+        let bitB = 0;
+        if (dx === 1) { bitA = DIR_RIGHT; bitB = DIR_LEFT; }
+        else if (dx === -1) { bitA = DIR_LEFT; bitB = DIR_RIGHT; }
+        else if (dy === 1) { bitA = DIR_BOTTOM; bitB = DIR_TOP; }
+        else if (dy === -1) { bitA = DIR_TOP; bitB = DIR_BOTTOM; }
+        adjMask[ay][ax] |= bitA;
+        adjMask[by][bx] |= bitB;
+      }
+
+      vis[sourcePos.y][sourcePos.x] = true;
+      vis[startCell.y][startCell.x] = true;
+      addEdge(sourcePos.x, sourcePos.y, startCell.x, startCell.y);
+
+      const stack = [startCell];
+      while (stack.length > 0) {
+        const curr = stack[stack.length - 1];
+        const neighbors = [];
+        for (let i = 0; i < 4; i++) {
+          const nx = curr.x + DIRS[i].dx;
+          const ny = curr.y + DIRS[i].dy;
+          if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+          if (vis[ny][nx] || blocked[ny][nx]) continue;
+          neighbors.push({ x: nx, y: ny });
+        }
+
+        if (neighbors.length === 0) {
+          stack.pop();
+          continue;
+        }
+
+        const pick = neighbors[Math.floor(rng() * neighbors.length)];
+        vis[pick.y][pick.x] = true;
+        addEdge(curr.x, curr.y, pick.x, pick.y);
+
+        // Targets are strictly degree-1 endpoints
+        if (!targetLookup[pick.x + ',' + pick.y]) {
+          stack.push(pick);
+        }
+      }
+
+      // Prune all degree-1 leaves that are neither SOURCE nor TARGET
+      const pruneQueue = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (x === sourcePos.x && y === sourcePos.y) continue;
+          if (targetLookup[x + ',' + y]) continue;
+          if (popcount4(adjMask[y][x]) === 1) {
+            pruneQueue.push({ x: x, y: y });
+          }
+        }
+      }
+
+      let pqHead = 0;
+      while (pqHead < pruneQueue.length) {
+        const leaf = pruneQueue[pqHead++];
+        const m = adjMask[leaf.y][leaf.x];
+        if (popcount4(m) !== 1) continue;
+
+        for (let i = 0; i < 4; i++) {
+          if ((m & DIRS[i].bit) !== 0) {
+            const px = leaf.x + DIRS[i].dx;
+            const py = leaf.y + DIRS[i].dy;
+            adjMask[leaf.y][leaf.x] = 0;
+            adjMask[py][px] &= ~DIRS[i].opp;
+            if (
+              !(px === sourcePos.x && py === sourcePos.y) &&
+              !targetLookup[px + ',' + py] &&
+              popcount4(adjMask[py][px]) === 1
+            ) {
+              pruneQueue.push({ x: px, y: py });
+            }
+            break;
+          }
+        }
+      }
+
+      let treeCount = 0;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (adjMask[y][x] !== 0) treeCount++;
+        }
+      }
+
+      return { adjMask: adjMask, treeCount: treeCount };
+    }
+
+    function buildLevel(levelNum) {
+      const spec = getLevelSpec(levelNum);
+      const size = spec.size;
+      const baseSeed = 0x51A7BEEF ^ Math.imul(levelNum + 29, 2654435761);
+
+      let bestCandidate = null;
+
+      for (let attempt = 0; attempt < 28; attempt++) {
+        const rng = mulberry32((baseSeed + attempt * 104729) >>> 0);
+        const sideMode = (levelNum + attempt) % 4;
+        let sx, sy, targets;
+
+        if (sideMode === 0) {
+          sx = 0; sy = spec.numTargets === 2 ? Math.floor(size * 0.5) : Math.floor(rng() * size);
+          targets = spec.numTargets === 2
+            ? [{ x: size - 1, y: 0 }, { x: size - 1, y: size - 1 }]
+            : [{ x: size - 1, y: Math.floor(rng() * size) }];
+        } else if (sideMode === 1) {
+          sx = spec.numTargets === 2 ? Math.floor(size * 0.5) : Math.floor(rng() * size); sy = 0;
+          targets = spec.numTargets === 2
+            ? [{ x: 0, y: size - 1 }, { x: size - 1, y: size - 1 }]
+            : [{ x: Math.floor(rng() * size), y: size - 1 }];
+        } else if (sideMode === 2) {
+          sx = size - 1; sy = spec.numTargets === 2 ? Math.floor(size * 0.5) : Math.floor(rng() * size);
+          targets = spec.numTargets === 2
+            ? [{ x: 0, y: 0 }, { x: 0, y: size - 1 }]
+            : [{ x: 0, y: Math.floor(rng() * size) }];
+        } else {
+          sx = spec.numTargets === 2 ? Math.floor(size * 0.5) : Math.floor(rng() * size); sy = size - 1;
+          targets = spec.numTargets === 2
+            ? [{ x: 0, y: 0 }, { x: size - 1, y: 0 }]
+            : [{ x: Math.floor(rng() * size), y: 0 }];
+        }
+
+        if (spec.numTargets === 1 && Math.abs(sx - targets[0].x) + Math.abs(sy - targets[0].y) < size) {
+          continue;
+        }
+
+        const sourcePos = { x: sx, y: sy };
+        const blocked = [];
+        const special = [];
+        for (let y = 0; y < size; y++) {
+          blocked[y] = [];
+          special[y] = [];
+          for (let x = 0; x < size; x++) {
+            blocked[y][x] = false;
+            special[y][x] = false;
+          }
+        }
+        special[sy][sx] = true;
+        for (let i = 0; i < targets.length; i++) {
+          special[targets[i].y][targets[i].x] = true;
+        }
+
+        // Pick a valid starting neighbor for SOURCE
+        const startNeighbors = [];
+        for (let i = 0; i < 4; i++) {
+          const nx = sx + DIRS[i].dx;
+          const ny = sy + DIRS[i].dy;
+          if (nx >= 0 && ny >= 0 && nx < size && ny < size && !special[ny][nx]) {
+            startNeighbors.push({ x: nx, y: ny });
+          }
+        }
+        if (startNeighbors.length === 0) continue;
+        const startCell = startNeighbors[Math.floor(rng() * startNeighbors.length)];
+
+        // Place BLOCK tiles while preserving connectivity
+        let placedBlocks = 0;
+        let blockTries = 0;
+        while (placedBlocks < spec.blocks && blockTries < 70) {
+          blockTries++;
+          const bx = Math.floor(rng() * size);
+          const by = Math.floor(rng() * size);
+          if (blocked[by][bx] || special[by][bx] || (bx === startCell.x && by === startCell.y)) {
+            continue;
+          }
+          blocked[by][bx] = true;
+          if (!canReachTargets(size, startCell, sourcePos, targets, blocked)) {
+            blocked[by][bx] = false;
+          } else {
+            placedBlocks++;
+          }
+        }
+
+        if (!canReachTargets(size, startCell, sourcePos, targets, blocked)) continue;
+
+        const carved = carveSteinerTree(size, sourcePos, startCell, targets, blocked, rng);
+        const candidate = {
+          rng: rng,
+          sourcePos: sourcePos,
+          targets: targets,
+          blocked: blocked,
+          adjMask: carved.adjMask,
+          treeCount: carved.treeCount
+        };
+
+        if (!bestCandidate || candidate.treeCount > bestCandidate.treeCount) {
+          bestCandidate = candidate;
+        }
+        if (carved.treeCount >= spec.minPathLen) {
+          break;
+        }
+      }
+
+      // Build grid from bestCandidate (guaranteed non-null!)
+      const c = bestCandidate;
+      const rng = c.rng;
+      const reqMasks = c.adjMask;
+      const grid = [];
+      const solutionPipeTiles = [];
+      const forbiddenDecoyCells = {};
+
+      for (let y = 0; y < size; y++) {
+        grid[y] = [];
+        for (let x = 0; x < size; x++) {
+          const t = createEmptyTile(x, y);
+          const isTarget = c.targets.some(function (tg) { return tg.x === x && tg.y === y; });
+
+          if (x === c.sourcePos.x && y === c.sourcePos.y) {
+            t.type = 'SOURCE';
+            t.fixedMask = reqMasks[y][x];
+            t.requiredMask = reqMasks[y][x];
+            t.onSolution = true;
+          } else if (isTarget) {
+            t.type = 'TARGET';
+            t.fixedMask = reqMasks[y][x];
+            t.requiredMask = reqMasks[y][x];
+            t.onSolution = true;
+          } else if (c.blocked[y][x]) {
+            t.type = 'BLOCK';
+          } else if (reqMasks[y][x] !== 0) {
+            const rm = reqMasks[y][x];
+            const deg = popcount4(rm);
+            t.requiredMask = rm;
+            t.onSolution = true;
+
+            if (deg === 4) {
+              t.type = 'CROSS';
+              t.baseMask = BASE_MASKS.CROSS;
+              t.solvedRot = 0;
+            } else if (deg === 3) {
+              t.type = 'TEE';
+              t.baseMask = BASE_MASKS.TEE;
+              for (let r = 0; r < 4; r++) {
+                if (rotateMask(t.baseMask, r) === rm) {
+                  t.solvedRot = r;
+                  break;
+                }
+              }
+            } else if (deg === 2) {
+              const isStraight = (rm === (DIR_TOP | DIR_BOTTOM) || rm === (DIR_LEFT | DIR_RIGHT));
+              // Safe upgrade options where extra open port faces ONLY non-tree space (no accidental shortcuts!)
+              const safeExtraDirs = [];
+              for (let di = 0; di < 4; di++) {
+                if ((rm & DIRS[di].bit) !== 0) continue;
+                const nx = x + DIRS[di].dx;
+                const ny = y + DIRS[di].dy;
+                if (nx < 0 || ny < 0 || nx >= size || ny >= size || c.blocked[ny][nx] || reqMasks[ny][nx] === 0) {
+                  safeExtraDirs.push({ dir: DIRS[di], nx: nx, ny: ny });
+                }
+              }
+
+              let upgraded = false;
+              if (levelNum >= 10 && safeExtraDirs.length === 2 && rng() < 0.14) {
+                t.type = 'CROSS';
+                t.baseMask = BASE_MASKS.CROSS;
+                t.solvedRot = 0;
+                for (let k = 0; k < safeExtraDirs.length; k++) {
+                  if (safeExtraDirs[k].nx >= 0 && safeExtraDirs[k].ny >= 0 && safeExtraDirs[k].nx < size && safeExtraDirs[k].ny < size) {
+                    forbiddenDecoyCells[safeExtraDirs[k].nx + ',' + safeExtraDirs[k].ny] = true;
+                  }
+                }
+                upgraded = true;
+              } else if (spec.teeChance > 0 && safeExtraDirs.length > 0 && rng() < spec.teeChance) {
+                const chosenExtra = safeExtraDirs[Math.floor(rng() * safeExtraDirs.length)];
+                const teeMask = rm | chosenExtra.dir.bit;
+                t.type = 'TEE';
+                t.baseMask = BASE_MASKS.TEE;
+                for (let r = 0; r < 4; r++) {
+                  if (rotateMask(t.baseMask, r) === teeMask) {
+                    t.solvedRot = r;
+                    break;
+                  }
+                }
+                if (chosenExtra.nx >= 0 && chosenExtra.ny >= 0 && chosenExtra.nx < size && chosenExtra.ny < size) {
+                  forbiddenDecoyCells[chosenExtra.nx + ',' + chosenExtra.ny] = true;
+                }
+                upgraded = true;
+              }
+
+              if (!upgraded) {
+                if (isStraight) {
+                  t.type = 'STRAIGHT';
+                  t.baseMask = BASE_MASKS.STRAIGHT;
+                  t.solvedRot = (rm === (DIR_TOP | DIR_BOTTOM)) ? 0 : 1;
+                } else {
+                  t.type = 'ELBOW';
+                  t.baseMask = BASE_MASKS.ELBOW;
+                  for (let r = 0; r < 4; r++) {
+                    if (rotateMask(t.baseMask, r) === rm) {
+                      t.solvedRot = r;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            t.rot = t.solvedRot;
+            solutionPipeTiles.push(t);
+          }
+          grid[y][x] = t;
+        }
+      }
+
+      // Fill safe unused cells with decorative decoy pipes (~55%) or EMPTY
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const t = grid[y][x];
+          if (t.type !== 'EMPTY') continue;
+          if (forbiddenDecoyCells[x + ',' + y]) continue;
+          if (rng() < 0.56) {
+            const roll = rng();
+            if (roll < 0.44) {
+              t.type = 'STRAIGHT';
+              t.baseMask = BASE_MASKS.STRAIGHT;
+            } else if (roll < 0.86) {
+              t.type = 'ELBOW';
+              t.baseMask = BASE_MASKS.ELBOW;
+            } else if (levelNum >= 5) {
+              t.type = 'TEE';
+              t.baseMask = BASE_MASKS.TEE;
+            } else {
+              t.type = 'ELBOW';
+              t.baseMask = BASE_MASKS.ELBOW;
+            }
+            t.rot = Math.floor(rng() * 4);
+          }
+        }
+      }
+
+      // Lock pipes (Levels 15-30) on rotatable solution pipes
+      const rotatablePathTiles = solutionPipeTiles.filter(function (t) {
+        return t.type !== 'CROSS';
+      });
+
+      if (spec.lockedCount > 0 && rotatablePathTiles.length >= spec.lockedCount + 2) {
+        const picked = [];
+        const step = rotatablePathTiles.length / (spec.lockedCount + 1);
+        for (let li = 1; li <= spec.lockedCount; li++) {
+          let idx = Math.min(
+            rotatablePathTiles.length - 1,
+            Math.max(0, Math.floor(li * step + (rng() - 0.5) * 0.6))
+          );
+          while (picked.indexOf(idx) !== -1) {
+            idx = (idx + 1) % rotatablePathTiles.length;
+          }
+          picked.push(idx);
+          rotatablePathTiles[idx].locked = true;
+          rotatablePathTiles[idx].rot = rotatablePathTiles[idx].solvedRot;
+        }
+      }
+
+      // Scramble unlocked rotatable solution pipes
+      const unlockedPathTiles = rotatablePathTiles.filter(function (t) {
+        return !t.locked;
+      });
+
+      for (let i = 0; i < unlockedPathTiles.length; i++) {
+        const t = unlockedPathTiles[i];
+        if (t.type === 'STRAIGHT') {
+          if (rng() < 0.88) {
+            t.rot = (t.solvedRot + 1) % 4;
+          }
+        } else {
+          const badRots = [];
+          for (let k = 1; k <= 3; k++) {
+            const candRot = (t.solvedRot + k) % 4;
+            if ((rotateMask(t.baseMask, candRot) & t.requiredMask) !== t.requiredMask) {
+              badRots.push(candRot);
+            }
+          }
+          if (badRots.length > 0 && rng() < 0.92) {
+            t.rot = badRots[Math.floor(rng() * badRots.length)];
+          } else {
+            t.rot = (t.solvedRot + 1 + Math.floor(rng() * 3)) % 4;
+          }
+        }
+      }
+
+      // Ensure puzzle never starts already solved
+      let initFlow = computeWaterFlow(grid, false);
+      let guard = 0;
+      while (initFlow.won && guard < unlockedPathTiles.length) {
+        const t = unlockedPathTiles[unlockedPathTiles.length - 1 - guard];
+        if (t.type === 'STRAIGHT') {
+          t.rot = (t.solvedRot + 1) % 4;
+        } else {
+          for (let k = 1; k <= 3; k++) {
+            const r = (t.solvedRot + k) % 4;
+            if ((rotateMask(t.baseMask, r) & t.requiredMask) !== t.requiredMask) {
+              t.rot = r;
+              break;
+            }
+          }
+        }
+        initFlow = computeWaterFlow(grid, false);
+        guard++;
+      }
+
+      // Calculate exact Par Moves
+      let exactClicks = 0;
+      for (let i = 0; i < unlockedPathTiles.length; i++) {
+        const t = unlockedPathTiles[i];
+        let minK = 0;
+        for (let k = 0; k < 4; k++) {
+          const testMask = rotateMask(t.baseMask, t.rot + k);
+          if ((testMask & t.requiredMask) === t.requiredMask) {
+            minK = k;
+            break;
+          }
+        }
+        exactClicks += minK;
+      }
+
+      // Sync initial visual state cleanly
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const t = grid[y][x];
+          t.visualAngle = t.rot * (Math.PI * 0.5);
+          t.startAngle = t.visualAngle;
+          t.targetAngle = t.visualAngle;
+          t.rotTimer = 1;
+          t.waterDelay = 0;
+          t.waterProgress = t.water ? 1 : 0;
+          t.tankFill = 0;
+        }
+      }
+
+      const parMoves = Math.max(3, exactClicks + (exactClicks >= 10 ? Math.floor(exactClicks * 0.12) : 1));
+
+      return {
+        level: levelNum,
+        size: size,
+        grid: grid,
+        parMoves: parMoves,
+        exactClicks: exactClicks,
+        numTargets: spec.numTargets,
+        lockedCount: spec.lockedCount,
+        wateredTargets: initFlow.wateredTargets
+      };
+    }
+
+    // =========================================================================
+    // 4. GAME STATE, SCORE, PARTICLES & TIMERS (100% dt-BASED)
+    // =========================================================================
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const safeProbe = document.getElementById('safeProbe');
+
+    const state = {
+      screen: 'menu',       // 'menu' | 'levels' | 'play'
+      overlay: null,        // null | 'pause' | 'win'
+      currentLevel: 1,
+      levelData: null,
+      moves: 0,
+      totalScore: 0,
+      sessionLevelScores: {},
+      levelWon: false,
+      winDelayTimer: 0,
+      lastStars: 0,
+      lastLevelScore: 0,
+      isNewHighScore: false,
+      starAnimTimer: 0,
+      starsPlayedSound: [false, false, false],
+      cursorX: 0,
+      cursorY: 0,
+      hoverTileX: -1,
+      hoverTileY: -1,
+      focusIndex: 0,
+      hoverBtnId: null,
+      pressedBtnId: null,
+      time: 0,
+      flowPhase: 0,
+      turbineAngle: 0,
+      toastText: '',
+      toastTimer: 0,
+      confetti: [],
+      bgBubbles: [],
+      waterSplashes: []
+    };
+
+    for (let i = 0; i < 24; i++) {
+      state.bgBubbles.push({
+        x: Math.random(),
+        y: Math.random(),
+        r: 4 + Math.random() * 14,
+        speed: 0.015 + Math.random() * 0.035,
+        alpha: 0.04 + Math.random() * 0.09,
+        wobble: Math.random() * Math.PI * 2
+      });
+    }
+
+    const layout = {
+      w: 800,
+      h: 600,
+      dpr: 1,
+      safeTop: 58,
+      safeBottom: 12,
+      safeLeft: 12,
+      safeRight: 12,
+      boardX: 0,
+      boardY: 0,
+      boardSize: 400,
+      tileSize: 80,
+      buttons: []
+    };
+
+    function measureSafeAreas() {
+      const cs = window.getComputedStyle(safeProbe);
+      const sat = parseFloat(cs.paddingTop) || 0;
+      const sab = parseFloat(cs.paddingBottom) || 0;
+      const sal = parseFloat(cs.paddingLeft) || 0;
+      const sar = parseFloat(cs.paddingRight) || 0;
+      layout.safeTop = Math.max(58, sat + 10);
+      layout.safeBottom = Math.max(12, sab + 8);
+      layout.safeLeft = Math.max(12, sal + 8);
+      layout.safeRight = Math.max(12, sar + 8);
+    }
+
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const cw = window.innerWidth || document.documentElement.clientWidth || 360;
+      const ch = window.innerHeight || document.documentElement.clientHeight || 640;
+      layout.w = cw;
+      layout.h = ch;
+      layout.dpr = dpr;
+      canvas.width = Math.max(1, Math.floor(cw * dpr));
+      canvas.height = Math.max(1, Math.floor(ch * dpr));
+      measureSafeAreas();
+    }
+
+    function showToast(text, duration) {
+      state.toastText = text;
+      state.toastTimer = duration || 2.2;
+    }
+
+    function startLevel(levelNum) {
+      const lv = Math.max(1, Math.min(TOTAL_LEVELS, levelNum));
+      state.currentLevel = lv;
+      state.levelData = buildLevel(lv);
+      state.moves = 0;
+      state.levelWon = false;
+      state.winDelayTimer = 0;
+      state.overlay = null;
+      state.confetti = [];
+      state.waterSplashes = [];
+      state.cursorX = 0;
+      state.cursorY = 0;
+      state.hoverTileX = -1;
+      state.hoverTileY = -1;
+      state.screen = 'play';
+      state.focusIndex = 0;
+
+      if (lv === 15) {
+        showToast('Mới: Ống khóa vít cố định (không thể xoay)!', 3.0);
+      } else if (state.levelData.numTargets === 2) {
+        showToast('Dẫn nước tới cả 2 bể ĐÍCH!', 2.5);
+      } else {
+        state.toastTimer = 0;
+      }
+    }
+
+    function spawnWinEffects() {
+      const colors = ['#38bdf8', '#22d3ee', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#ffffff'];
+      const cx = layout.boardX + layout.boardSize * 0.5;
+      const cy = layout.boardY + layout.boardSize * 0.45;
+      for (let i = 0; i < 85; i++) {
+        const angle = -Math.PI * 0.5 + (Math.random() - 0.5) * Math.PI * 1.4;
+        const speed = 180 + Math.random() * 380;
+        state.confetti.push({
+          x: cx + (Math.random() - 0.5) * layout.boardSize * 0.65,
+          y: cy + (Math.random() - 0.5) * layout.boardSize * 0.3,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 80,
+          w: 6 + Math.random() * 7,
+          h: 4 + Math.random() * 5,
+          rot: Math.random() * Math.PI * 2,
+          vrot: (Math.random() - 0.5) * 12,
+          color: colors[i % colors.length],
+          life: 2.2 + Math.random() * 1.1
+        });
+      }
+    }
+
+    function rotateTileAt(gx, gy) {
+      if (state.screen !== 'play' || state.overlay !== null || state.levelWon) return;
+      const ld = state.levelData;
+      if (!ld) return;
+      if (gx < 0 || gy < 0 || gx >= ld.size || gy >= ld.size) return;
+
+      const tile = ld.grid[gy][gx];
+      state.cursorX = gx;
+      state.cursorY = gy;
+
+      if (tile.type === 'EMPTY' || tile.type === 'BLOCK' || tile.type === 'SOURCE' || tile.type === 'TARGET') {
+        return;
+      }
+
+      if (tile.locked) {
+        tile.lockedShake = 0.24;
+        playLockedClank();
+        showToast('Ống đã khóa vít cố định!', 1.4);
+        return;
+      }
+
+      tile.rot = (tile.rot + 1) % 4;
+      tile.startAngle = tile.visualAngle;
+      tile.targetAngle += Math.PI * 0.5;
+      tile.rotTimer = 0;
+      state.moves++;
+
+      playRotateSound();
+
+      const flowRes = computeWaterFlow(ld.grid, true);
+      ld.wateredTargets = flowRes.wateredTargets;
+
+      if (flowRes.newlyWatered > 0) {
+        playWaterFlowSound(flowRes.newlyWatered);
+      }
+
+      if (flowRes.won) {
+        onLevelCompleted();
+      }
+    }
+
+    function onLevelCompleted() {
+      state.levelWon = true;
+      state.winDelayTimer = 0.78;
+      state.starAnimTimer = 0;
+      state.starsPlayedSound = [false, false, false];
+
+      const lv = state.currentLevel;
+      const par = state.levelData.parMoves;
+      let stars = 1;
+      if (state.moves <= par) {
+        stars = 3;
+      } else if (state.moves <= Math.ceil(par * 1.45)) {
+        stars = 2;
+      }
+      state.lastStars = stars;
+
+      const basePoints = 300 + lv * 60;
+      const starBonus = stars * (150 + lv * 20);
+      const effBonus = state.moves <= par ? ((par - state.moves) * 40 + 150) : 0;
+      const levelReward = Math.floor(basePoints + starBonus + effBonus);
+      state.lastLevelScore = levelReward;
+
+      const prevSessionBest = state.sessionLevelScores[lv] || 0;
+      if (levelReward > prevSessionBest) {
+        state.sessionLevelScores[lv] = levelReward;
+      }
+      let newTotal = 0;
+      const keys = Object.keys(state.sessionLevelScores);
+      for (let i = 0; i < keys.length; i++) {
+        newTotal += state.sessionLevelScores[keys[i]];
+      }
+      state.totalScore = Math.floor(newTotal);
+
+      const prevStars = savedData.levelStars[String(lv)] || 0;
+      if (stars > prevStars) {
+        savedData.levelStars[String(lv)] = stars;
+      }
+      if (lv >= savedData.unlockedLevel && lv < TOTAL_LEVELS) {
+        savedData.unlockedLevel = lv + 1;
+      }
+
+      state.isNewHighScore = sendHighScoreIfNeeded(state.totalScore);
+      spawnWinEffects();
+      playWinFanfare();
+    }
+
+    // =========================================================================
+    // 5. DRAWING HELPERS & PIPE / UI RENDERING
+    // =========================================================================
+    function roundRectPath(x, y, w, h, r) {
+      const radius = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    }
+
+    function registerButton(id, x, y, w, h, onClick, disabled) {
+      layout.buttons.push({
+        id: id,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        onClick: onClick,
+        disabled: Boolean(disabled)
+      });
+    }
+
+    function drawButton(id, x, y, w, h, label, variant, isFocused, disabled, iconType) {
+      registerButton(id, x, y, w, h, null, disabled);
+      const isHovered = !disabled && (state.hoverBtnId === id || isFocused);
+      const isPressed = !disabled && state.pressedBtnId === id;
+      const oy = isPressed ? 2 : 0;
+
+      ctx.save();
+      if (!disabled && (variant === 'primary' || variant === 'success')) {
+        ctx.shadowColor = variant === 'success'
+          ? (isHovered ? 'rgba(52, 211, 153, 0.55)' : 'rgba(16, 185, 129, 0.3)')
+          : (isHovered ? 'rgba(56, 189, 248, 0.55)' : 'rgba(14, 165, 233, 0.3)');
+        ctx.shadowBlur = isHovered ? 16 : 9;
+        ctx.shadowOffsetY = 3;
+      }
+
+      roundRectPath(x, y + oy, w, h, Math.min(14, h * 0.32));
+
+      if (disabled) {
+        ctx.fillStyle = 'rgba(30, 41, 59, 0.6)';
+      } else if (variant === 'primary') {
+        const g = ctx.createLinearGradient(x, y + oy, x, y + h + oy);
+        g.addColorStop(0, isHovered ? '#38bdf8' : '#0ea5e9');
+        g.addColorStop(1, isHovered ? '#0284c7' : '#0369a1');
+        ctx.fillStyle = g;
+      } else if (variant === 'success') {
+        const g = ctx.createLinearGradient(x, y + oy, x, y + h + oy);
+        g.addColorStop(0, isHovered ? '#34d399' : '#10b981');
+        g.addColorStop(1, isHovered ? '#059669' : '#047857');
+        ctx.fillStyle = g;
+      } else {
+        ctx.fillStyle = isHovered ? 'rgba(30, 58, 95, 0.92)' : 'rgba(15, 34, 58, 0.88)';
+      }
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.lineWidth = isFocused ? 2.5 : 1.5;
+      ctx.strokeStyle = isFocused
+        ? '#fde047'
+        : (disabled
+            ? 'rgba(100, 116, 139, 0.3)'
+            : (variant === 'primary' || variant === 'success'
+                ? 'rgba(186, 230, 253, 0.65)'
+                : (isHovered ? 'rgba(56, 189, 248, 0.8)' : 'rgba(56, 189, 248, 0.32)')));
+      ctx.stroke();
+
+      if (label) {
+        ctx.fillStyle = disabled ? '#64748b' : '#f8fafc';
+        const fontSize = Math.max(12, Math.min(18, Math.floor(h * 0.38)));
+        ctx.font = '700 ' + fontSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, x + w * 0.5, y + h * 0.5 + oy + 0.5, Math.max(20, w - 16));
+      } else if (iconType) {
+        drawButtonIcon(iconType, x + w * 0.5, y + h * 0.5 + oy, Math.min(w, h) * 0.38);
+      }
+
+      ctx.restore();
+    }
+
+    function drawButtonIcon(type, cx, cy, r) {
+      ctx.save();
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      if (type === 'pause') {
+        const bw = r * 0.34;
+        const bh = r * 1.1;
+        ctx.fillRect(cx - r * 0.45, cy - bh * 0.5, bw, bh);
+        ctx.fillRect(cx + r * 0.45 - bw, cy - bh * 0.5, bw, bh);
+      } else if (type === 'restart') {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 0.65, -Math.PI * 0.75, Math.PI * 0.8);
+        ctx.stroke();
+        const ax = cx + Math.cos(-Math.PI * 0.75) * r * 0.65;
+        const ay = cy + Math.sin(-Math.PI * 0.75) * r * 0.65;
+        ctx.beginPath();
+        ctx.moveTo(ax - 1, ay - 5);
+        ctx.lineTo(ax - 5, ay + 2);
+        ctx.lineTo(ax + 3, ay + 2);
+        ctx.closePath();
+        ctx.fill();
+      } else if (type === 'soundOn' || type === 'soundOff') {
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.65, cy - r * 0.25);
+        ctx.lineTo(cx - r * 0.25, cy - r * 0.25);
+        ctx.lineTo(cx + r * 0.15, cy - r * 0.62);
+        ctx.lineTo(cx + r * 0.15, cy + r * 0.62);
+        ctx.lineTo(cx - r * 0.25, cy + r * 0.25);
+        ctx.lineTo(cx - r * 0.65, cy + r * 0.25);
+        ctx.closePath();
+        ctx.fill();
+        if (type === 'soundOn') {
+          ctx.beginPath();
+          ctx.arc(cx + r * 0.2, cy, r * 0.38, -0.7, 0.7);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(cx + r * 0.2, cy, r * 0.68, -0.75, 0.75);
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = '#f87171';
+          ctx.beginPath();
+          ctx.moveTo(cx + r * 0.3, cy - r * 0.35);
+          ctx.lineTo(cx + r * 0.78, cy + r * 0.35);
+          ctx.moveTo(cx + r * 0.78, cy - r * 0.35);
+          ctx.lineTo(cx + r * 0.3, cy + r * 0.35);
+          ctx.stroke();
+        }
+      } else if (type === 'back') {
+        ctx.beginPath();
+        ctx.moveTo(cx + r * 0.45, cy);
+        ctx.lineTo(cx - r * 0.45, cy);
+        ctx.moveTo(cx - r * 0.05, cy - r * 0.45);
+        ctx.lineTo(cx - r * 0.48, cy);
+        ctx.lineTo(cx - r * 0.05, cy + r * 0.45);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawStarShape(cx, cy, outerR, innerR, filled, glow) {
+      ctx.save();
+      if (glow && filled) {
+        ctx.shadowColor = 'rgba(250, 204, 21, 0.75)';
+        ctx.shadowBlur = 14;
+      }
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const ang = -Math.PI * 0.5 + i * (Math.PI / 5);
+        const rad = i % 2 === 0 ? outerR : innerR;
+        const px = cx + Math.cos(ang) * rad;
+        const py = cy + Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+
+      if (filled) {
+        const g = ctx.createLinearGradient(cx, cy - outerR, cx, cy + outerR);
+        g.addColorStop(0, '#fef08a');
+        g.addColorStop(0.55, '#facc15');
+        g.addColorStop(1, '#ca8a04');
+        ctx.fillStyle = g;
+        ctx.fill();
+        ctx.strokeStyle = '#fef9c3';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(51, 65, 85, 0.55)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawBackground() {
+      const w = layout.w;
+      const h = layout.h;
+
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
+      bgGrad.addColorStop(0, '#071426');
+      bgGrad.addColorStop(0.55, '#0b213b');
+      bgGrad.addColorStop(1, '#071525');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.045)';
+      ctx.lineWidth = 1;
+      const step = 44;
+      ctx.beginPath();
+      for (let x = (w % step) * 0.5; x < w; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      for (let y = (h % step) * 0.5; y < h; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+
+      for (let i = 0; i < state.bgBubbles.length; i++) {
+        const b = state.bgBubbles[i];
+        const bx = b.x * w + Math.sin(state.time * 0.9 + b.wobble) * 14;
+        const by = b.y * h;
+        ctx.beginPath();
+        ctx.arc(bx, by, b.r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(56, 189, 248, ' + b.alpha.toFixed(3) + ')';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(165, 243, 252, ' + (b.alpha * 1.4).toFixed(3) + ')';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawPipeGeometry(tile, tileSize, cx, cy) {
+      const half = tileSize * 0.5;
+      const outerW = tileSize * 0.39;
+      const innerW = tileSize * 0.21;
+      const flangeLen = tileSize * 0.095;
+      const flangeW = tileSize * 0.48;
+      const shakeX = tile.lockedShake > 0 ? Math.sin(tile.lockedShake * 65) * 3 : 0;
+
+      ctx.save();
+      ctx.translate(cx + shakeX, cy);
+
+      if (tile.locked) {
+        const plateR = tileSize * 0.44;
+        roundRectPath(-plateR, -plateR, plateR * 2, plateR * 2, tileSize * 0.12);
+        const plateGrad = ctx.createLinearGradient(-plateR, -plateR, plateR, plateR);
+        plateGrad.addColorStop(0, '#473624');
+        plateGrad.addColorStop(0.5, '#2b241d');
+        plateGrad.addColorStop(1, '#3b2e1e');
+        ctx.fillStyle = plateGrad;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        const screwOff = tileSize * 0.31;
+        const screwR = Math.max(2.6, tileSize * 0.056);
+        const corners = [
+          [-screwOff, -screwOff],
+          [screwOff, -screwOff],
+          [-screwOff, screwOff],
+          [screwOff, screwOff]
+        ];
+        for (let i = 0; i < 4; i++) {
+          const sx = corners[i][0];
+          const sy = corners[i][1];
+          ctx.beginPath();
+          ctx.arc(sx, sy, screwR, 0, Math.PI * 2);
+          ctx.fillStyle = '#d97706';
+          ctx.fill();
+          ctx.strokeStyle = '#fde68a';
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(sx - screwR * 0.55, sy);
+          ctx.lineTo(sx + screwR * 0.55, sy);
+          ctx.moveTo(sx, sy - screwR * 0.55);
+          ctx.lineTo(sx, sy + screwR * 0.55);
+          ctx.strokeStyle = '#451a03';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
+      }
+
+      ctx.rotate(tile.visualAngle);
+
+      const baseMask = tile.baseMask;
+      const arms = [];
+      for (let i = 0; i < 4; i++) {
+        if ((baseMask & DIRS[i].bit) !== 0) arms.push(DIRS[i]);
+      }
+
+      // Drop shadow
+      ctx.save();
+      ctx.translate(0, 2.5);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.lineWidth = outerW;
+      ctx.lineCap = 'butt';
+      for (let i = 0; i < arms.length; i++) {
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(arms[i].dx * half, arms[i].dy * half);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, outerW * 0.52, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.fill();
+      ctx.restore();
+
+      // Metallic pipe casing
+      const shellGrad = ctx.createLinearGradient(-half, -half, half, half);
+      if (tile.locked) {
+        shellGrad.addColorStop(0, '#927b5c');
+        shellGrad.addColorStop(0.5, '#64543e');
+        shellGrad.addColorStop(1, '#483b2a');
+      } else {
+        shellGrad.addColorStop(0, '#7c96b4');
+        shellGrad.addColorStop(0.5, '#4b637f');
+        shellGrad.addColorStop(1, '#31445c');
+      }
+
+      ctx.strokeStyle = shellGrad;
+      ctx.lineWidth = outerW;
+      ctx.lineCap = 'butt';
+      for (let i = 0; i < arms.length; i++) {
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(arms[i].dx * half, arms[i].dy * half);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, outerW * 0.54, 0, Math.PI * 2);
+      ctx.fillStyle = shellGrad;
+      ctx.fill();
+
+      // Inner hollow channel
+      ctx.strokeStyle = '#0e1d30';
+      ctx.lineWidth = innerW;
+      ctx.lineCap = 'butt';
+      for (let i = 0; i < arms.length; i++) {
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(arms[i].dx * half, arms[i].dy * half);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, innerW * 0.52, 0, Math.PI * 2);
+      ctx.fillStyle = '#0e1d30';
+      ctx.fill();
+
+      // Animated water wave inside pipe according to BFS distance
+      if (tile.waterProgress > 0.01) {
+        const wp = tile.waterProgress;
+        const bfsShift = (tile.bfsDist < 999 ? tile.bfsDist : 0) * 0.65;
+        const waveVal = 0.5 + 0.5 * Math.sin(state.flowPhase * 4.5 - bfsShift);
+        const wGlow = 0.65 + 0.35 * waveVal;
+
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, wp * 1.1);
+        ctx.shadowColor = 'rgba(34, 211, 238, 0.75)';
+        ctx.shadowBlur = 8 * wGlow;
+
+        const waterGrad = ctx.createRadialGradient(0, 0, 1, 0, 0, half);
+        waterGrad.addColorStop(0, waveVal > 0.55 ? '#67e8f9' : '#22d3ee');
+        waterGrad.addColorStop(1, '#0284c7');
+
+        ctx.strokeStyle = waterGrad;
+        ctx.lineWidth = innerW * 0.88 * wp;
+        ctx.lineCap = 'butt';
+        for (let i = 0; i < arms.length; i++) {
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(arms[i].dx * half, arms[i].dy * half);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(0, 0, innerW * 0.45 * wp, 0, Math.PI * 2);
+        ctx.fillStyle = '#67e8f9';
+        ctx.fill();
+
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(224, 242, 254, ' + (0.65 * wp).toFixed(2) + ')';
+        ctx.lineWidth = Math.max(2, innerW * 0.3 * wp);
+        ctx.lineCap = 'round';
+        ctx.setLineDash([tileSize * 0.12, tileSize * 0.16]);
+        ctx.lineDashOffset = -(state.flowPhase * 34 - bfsShift * 14);
+        for (let i = 0; i < arms.length; i++) {
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(arms[i].dx * half, arms[i].dy * half);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Metallic flange collars
+      for (let i = 0; i < arms.length; i++) {
+        const d = arms[i];
+        ctx.save();
+        const fx = d.dx * (half - flangeLen * 0.5);
+        const fy = d.dy * (half - flangeLen * 0.5);
+        const isVert = d.dy !== 0;
+        const rw = isVert ? flangeW : flangeLen;
+        const rh = isVert ? flangeLen : flangeW;
+        roundRectPath(fx - rw * 0.5, fy - rh * 0.5, rw, rh, 2.5);
+        ctx.fillStyle = tile.locked ? '#b4976e' : '#8aa4c2';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(-outerW * 0.14, -outerW * 0.14, outerW * 0.12, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawSourceTile(tile, tileSize, cx, cy) {
+      const half = tileSize * 0.5;
+      const mask = tile.fixedMask;
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      for (let i = 0; i < 4; i++) {
+        if ((mask & DIRS[i].bit) !== 0) {
+          const d = DIRS[i];
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = tileSize * 0.36;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(d.dx * half, d.dy * half);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#67e8f9';
+          ctx.lineWidth = tileSize * 0.2;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(d.dx * half, d.dy * half);
+          ctx.stroke();
+        }
+      }
+
+      const rad = tileSize * 0.37;
+      ctx.shadowColor = 'rgba(14, 165, 233, 0.65)';
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(0, 0, rad, 0, Math.PI * 2);
+      const pg = ctx.createRadialGradient(-rad * 0.3, -rad * 0.3, 2, 0, 0, rad);
+      pg.addColorStop(0, '#38bdf8');
+      pg.addColorStop(0.55, '#0284c7');
+      pg.addColorStop(1, '#0c4a6e');
+      ctx.fillStyle = pg;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = '#bae6fd';
+      ctx.stroke();
+
+      ctx.save();
+      ctx.rotate(state.turbineAngle);
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.88)';
+      ctx.lineWidth = Math.max(2, tileSize * 0.05);
+      ctx.lineCap = 'round';
+      for (let b = 0; b < 3; b++) {
+        const ang = (b * Math.PI * 2) / 3;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(ang) * rad * 0.65, Math.sin(ang) * rad * 0.65);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, rad * 0.34, 0, Math.PI * 2);
+      ctx.fillStyle = '#082f49';
+      ctx.fill();
+
+      ctx.fillStyle = '#f0f9ff';
+      ctx.font = '800 ' + Math.max(8, Math.floor(tileSize * 0.155)) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('NGUỒN', 0, rad * 0.74);
+
+      ctx.restore();
+    }
+
+    function drawTargetTile(tile, tileSize, cx, cy) {
+      const half = tileSize * 0.5;
+      const mask = tile.fixedMask;
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      for (let i = 0; i < 4; i++) {
+        if ((mask & DIRS[i].bit) !== 0) {
+          const d = DIRS[i];
+          ctx.strokeStyle = '#64748b';
+          ctx.lineWidth = tileSize * 0.36;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(d.dx * half, d.dy * half);
+          ctx.stroke();
+
+          ctx.strokeStyle = tile.waterProgress > 0.2 ? '#22d3ee' : '#0e1d30';
+          ctx.lineWidth = tileSize * 0.2;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(d.dx * half, d.dy * half);
+          ctx.stroke();
+        }
+      }
+
+      const tw = tileSize * 0.72;
+      const th = tileSize * 0.72;
+      const tx = -tw * 0.5;
+      const ty = -th * 0.5;
+
+      if (tile.water) {
+        ctx.shadowColor = 'rgba(52, 211, 153, 0.7)';
+        ctx.shadowBlur = 14;
+      }
+
+      roundRectPath(tx, ty, tw, th, tileSize * 0.16);
+      ctx.fillStyle = '#091829';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      ctx.save();
+      roundRectPath(tx + 2, ty + 2, tw - 4, th - 4, tileSize * 0.13);
+      ctx.clip();
+
+      const fillAmt = tile.water ? Math.max(0.18, tile.tankFill) : 0;
+      if (fillAmt > 0.01) {
+        const waterTopY = ty + th - (th - 4) * fillAmt;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty + th);
+        const samples = 14;
+        for (let s = 0; s <= samples; s++) {
+          const sx = tx + (tw * s) / samples;
+          const waveY = waterTopY + Math.sin(state.flowPhase * 6 + s * 0.75) * (tileSize * 0.035);
+          ctx.lineTo(sx, waveY);
+        }
+        ctx.lineTo(tx + tw, ty + th);
+        ctx.closePath();
+
+        const wg = ctx.createLinearGradient(0, waterTopY, 0, ty + th);
+        wg.addColorStop(0, '#67e8f9');
+        wg.addColorStop(0.5, '#06b6d4');
+        wg.addColorStop(1, '#0284c7');
+        ctx.fillStyle = wg;
+        ctx.fill();
+      }
+      ctx.restore();
+
+      roundRectPath(tx, ty, tw, th, tileSize * 0.16);
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = tile.water ? '#34d399' : '#94a3b8';
+      ctx.stroke();
+
+      ctx.fillStyle = tile.water ? '#ecfeff' : '#cbd5e1';
+      ctx.font = '800 ' + Math.max(9, Math.floor(tileSize * 0.18)) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('ĐÍCH', 0, 0);
+
+      ctx.restore();
+    }
+
+    function drawBlockTile(tileSize, cx, cy) {
+      const s = tileSize * 0.84;
+      const x = cx - s * 0.5;
+      const y = cy - s * 0.5;
+      ctx.save();
+      roundRectPath(x, y, s, s, tileSize * 0.14);
+      const g = ctx.createLinearGradient(x, y, x + s, y + s);
+      g.addColorStop(0, '#334155');
+      g.addColorStop(1, '#1e293b');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      const pad = s * 0.26;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+      ctx.lineWidth = Math.max(2, tileSize * 0.045);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x + pad, y + pad);
+      ctx.lineTo(x + s - pad, y + s - pad);
+      ctx.moveTo(x + s - pad, y + pad);
+      ctx.lineTo(x + pad, y + s - pad);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 6. SCREENS RENDERING (MENU, LEVEL SELECT, GAMEPLAY, PAUSE, WIN)
+    // =========================================================================
+    function drawDecorativeMenuPipes() {
+      const w = layout.w;
+      const h = layout.h;
+      ctx.save();
+      ctx.globalAlpha = 0.28;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      const paths = [
+        [[0.05, 0.22], [0.22, 0.22], [0.22, 0.52], [0.12, 0.52], [0.12, 0.82]],
+        [[0.95, 0.28], [0.78, 0.28], [0.78, 0.62], [0.89, 0.62], [0.89, 0.86]]
+      ];
+
+      for (let p = 0; p < paths.length; p++) {
+        const pts = paths[p];
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 22;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0] * w, pts[0][1] * h);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#0ea5e9';
+        ctx.lineWidth = 10;
+        ctx.stroke();
+
+        ctx.strokeStyle = '#bae6fd';
+        ctx.lineWidth = 4;
+        ctx.setLineDash([16, 22]);
+        ctx.lineDashOffset = -(state.flowPhase * 42 + p * 18);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    }
+
+    function drawMenuScreen() {
+      const w = layout.w;
+      const h = layout.h;
+      const top = layout.safeTop;
+      const usableH = h - top - layout.safeBottom;
+      const usableW = w - layout.safeLeft - layout.safeRight;
+      const isCompactLandscape = (w > h * 1.3 && usableH < 410);
+
+      drawDecorativeMenuPipes();
+
+      let totalStars = 0;
+      for (let i = 1; i <= TOTAL_LEVELS; i++) {
+        totalStars += savedData.levelStars[String(i)] || 0;
+      }
+
+      const playLabel = savedData.unlockedLevel > 1
+        ? 'CHƠI TIẾP (MÀN ' + savedData.unlockedLevel + ')'
+        : 'CHƠI NGAY';
+      const soundText = !systemAudioEnabled
+        ? 'ÂM THANH: TẮT (HỆ THỐNG)'
+        : (savedData.soundEnabled ? 'ÂM THANH: BẬT' : 'ÂM THANH: TẮT');
+
+      if (isCompactLandscape) {
+        // 2-column sleek card for short mobile landscape (e.g. 667x375)
+        const cardW = Math.min(620, usableW - 12);
+        const cardH = Math.min(280, usableH - 8);
+        const cardX = (w - cardW) * 0.5;
+        const cardY = top + (usableH - cardH) * 0.5;
+
+        ctx.save();
+        roundRectPath(cardX, cardY, cardW, cardH, 20);
+        const cg = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+        cg.addColorStop(0, 'rgba(15, 34, 58, 0.94)');
+        cg.addColorStop(1, 'rgba(9, 22, 40, 0.96)');
+        ctx.fillStyle = cg;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Left column: emblem, title, stats
+        const leftCx = cardX + cardW * 0.27;
+        const iconY = cardY + cardH * 0.21;
+        ctx.beginPath();
+        ctx.arc(leftCx, iconY, 22, 0, Math.PI * 2);
+        const ig = ctx.createRadialGradient(leftCx, iconY - 4, 2, leftCx, iconY, 24);
+        ig.addColorStop(0, '#67e8f9');
+        ig.addColorStop(1, '#0284c7');
+        ctx.fillStyle = ig;
+        ctx.fill();
+        ctx.strokeStyle = '#bae6fd';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(leftCx, iconY - 9);
+        ctx.quadraticCurveTo(leftCx + 9, iconY + 1, leftCx, iconY + 9);
+        ctx.quadraticCurveTo(leftCx - 9, iconY + 1, leftCx, iconY - 9);
+        ctx.fillStyle = '#f0f9ff';
+        ctx.fill();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '800 20px sans-serif';
+        ctx.fillText('XOAY ỐNG DẪN NƯỚC', leftCx, cardY + cardH * 0.44, cardW * 0.46);
+
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = '600 11px sans-serif';
+        ctx.fillText('30 MÀN THỬ THÁCH', leftCx, cardY + cardH * 0.56);
+
+        const statW = cardW * 0.21;
+        const statH = 48;
+        const statY = cardY + cardH * 0.67;
+        drawMiniStatPill(leftCx - statW - 5, statY, statW, statH, 'KỶ LỤC', String(savedData.highScore), '#fde047');
+        drawMiniStatPill(leftCx + 5, statY, statW, statH, 'TỔNG SAO', '★ ' + totalStars + '/90', '#38bdf8');
+
+        // Right column: action buttons
+        const btnX = cardX + cardW * 0.53;
+        const btnW = cardW * 0.42;
+        const btnH = Math.min(46, Math.floor((cardH - 56) / 3));
+        const btnGap = 10;
+        const totalBtnsH = btnH * 3 + btnGap * 2;
+        const firstBtnY = cardY + (cardH - totalBtnsH) * 0.5 - 6;
+
+        drawButton('menu_play', btnX, firstBtnY, btnW, btnH, playLabel, 'primary', state.focusIndex === 0, !isDataLoaded);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          startLevel(savedData.unlockedLevel);
+        };
+
+        drawButton('menu_levels', btnX, firstBtnY + btnH + btnGap, btnW, btnH, 'CHỌN MÀN (1 – 30)', 'secondary', state.focusIndex === 1, !isDataLoaded);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          state.screen = 'levels';
+          state.focusIndex = Math.max(0, savedData.unlockedLevel - 1);
+        };
+
+        drawButton('menu_sound', btnX, firstBtnY + (btnH + btnGap) * 2, btnW, btnH, soundText, 'secondary', state.focusIndex === 2, !isDataLoaded);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          savedData.soundEnabled = !savedData.soundEnabled;
+          syncAudioState();
+          playButtonClick();
+          saveData();
+        };
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = '500 10px sans-serif';
+        ctx.fillText('WASD / Mũi tên + Space để chơi', btnX + btnW * 0.5, cardY + cardH - 14, btnW);
+        ctx.restore();
+        return;
+      }
+
+      // Standard vertical / portrait card
+      const cardW = Math.min(440, usableW - 12);
+      const cardH = Math.min(usableH - 8, 470);
+      const cardX = (w - cardW) * 0.5;
+      const cardY = top + (usableH - cardH) * 0.5;
+
+      ctx.save();
+      roundRectPath(cardX, cardY, cardW, cardH, 24);
+      const cg = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+      cg.addColorStop(0, 'rgba(15, 34, 58, 0.93)');
+      cg.addColorStop(1, 'rgba(9, 22, 40, 0.96)');
+      ctx.fillStyle = cg;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const iconR = Math.min(28, cardH * 0.065);
+      const iconY = cardY + cardH * 0.12;
+      ctx.beginPath();
+      ctx.arc(w * 0.5, iconY, iconR, 0, Math.PI * 2);
+      const ig = ctx.createRadialGradient(w * 0.5, iconY - 5, 2, w * 0.5, iconY, iconR + 2);
+      ig.addColorStop(0, '#67e8f9');
+      ig.addColorStop(1, '#0284c7');
+      ctx.fillStyle = ig;
+      ctx.fill();
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5, iconY - iconR * 0.42);
+      ctx.quadraticCurveTo(w * 0.5 + iconR * 0.42, iconY + 2, w * 0.5, iconY + iconR * 0.42);
+      ctx.quadraticCurveTo(w * 0.5 - iconR * 0.42, iconY + 2, w * 0.5, iconY - iconR * 0.42);
+      ctx.fillStyle = '#f0f9ff';
+      ctx.fill();
+
+      const titleSize = Math.max(20, Math.min(31, Math.floor(cardW * 0.072)));
+      ctx.font = '800 ' + titleSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = 'rgba(56, 189, 248, 0.5)';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText('XOAY ỐNG DẪN NƯỚC', w * 0.5, cardY + cardH * 0.245, cardW - 24);
+      ctx.shadowBlur = 0;
+
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 ' + Math.max(11, Math.floor(cardW * 0.031)) + 'px sans-serif';
+      ctx.fillText('NỐI NGUỒN KHƠI DÒNG • 30 MÀN THỬ THÁCH', w * 0.5, cardY + cardH * 0.315, cardW - 24);
+
+      const statW = (cardW - 56) * 0.48;
+      const statH = Math.min(52, Math.floor(cardH * 0.12));
+      const statY = cardY + cardH * 0.37;
+      drawMiniStatPill(cardX + 24, statY, statW, statH, 'KỶ LỤC', String(savedData.highScore), '#fde047');
+      drawMiniStatPill(cardX + cardW - 24 - statW, statY, statW, statH, 'TỔNG SAO', '★ ' + totalStars + ' / 90', '#38bdf8');
+
+      const btnW = cardW - 56;
+      const btnAreaTop = statY + statH + 14;
+      const btnAreaBottom = cardY + cardH - 28;
+      const availBtnH = btnAreaBottom - btnAreaTop;
+      const btnGap = Math.max(8, Math.floor(availBtnH * 0.06));
+      const btnH = Math.min(50, Math.max(34, Math.floor((availBtnH - btnGap * 2) / 3)));
+      const btnX = cardX + 28;
+      const firstBtnY = btnAreaTop + Math.max(0, (availBtnH - (btnH * 3 + btnGap * 2)) * 0.5);
+
+      drawButton('menu_play', btnX, firstBtnY, btnW, btnH, playLabel, 'primary', state.focusIndex === 0, !isDataLoaded);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        startLevel(savedData.unlockedLevel);
+      };
+
+      drawButton('menu_levels', btnX, firstBtnY + (btnH + btnGap), btnW, btnH, 'CHỌN MÀN (1 – 30)', 'secondary', state.focusIndex === 1, !isDataLoaded);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        state.screen = 'levels';
+        state.focusIndex = Math.max(0, savedData.unlockedLevel - 1);
+      };
+
+      drawButton('menu_sound', btnX, firstBtnY + (btnH + btnGap) * 2, btnW, btnH, soundText, 'secondary', state.focusIndex === 2, !isDataLoaded);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        savedData.soundEnabled = !savedData.soundEnabled;
+        syncAudioState();
+        playButtonClick();
+        saveData();
+      };
+
+      ctx.fillStyle = '#64748b';
+      ctx.font = '500 11px sans-serif';
+      ctx.fillText('Chạm hoặc WASD / Mũi tên + Space để chơi', w * 0.5, cardY + cardH - 14, cardW - 20);
+      ctx.restore();
+    }
+
+    function drawMiniStatPill(x, y, w, h, label, value, valColor) {
+      roundRectPath(x, y, w, h, 12);
+      ctx.fillStyle = 'rgba(14, 116, 144, 0.22)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 10px sans-serif';
+      ctx.fillText(label, x + w * 0.5, y + h * 0.32, w - 10);
+      ctx.fillStyle = valColor;
+      ctx.font = '800 ' + Math.max(13, Math.floor(h * 0.34)) + 'px sans-serif';
+      ctx.fillText(value, x + w * 0.5, y + h * 0.71, w - 10);
+    }
+
+    function drawLevelsScreen() {
+      const w = layout.w;
+      const h = layout.h;
+      const top = layout.safeTop;
+      const isWide = w > h * 1.15;
+
+      const headerH = 46;
+      drawButton('lvl_back', layout.safeLeft + 4, top + 2, 42, 42, null, 'secondary', state.focusIndex === 30, false, 'back');
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        state.screen = 'menu';
+        state.focusIndex = 1;
+      };
+
+      let totalStars = 0;
+      for (let i = 1; i <= TOTAL_LEVELS; i++) {
+        totalStars += savedData.levelStars[String(i)] || 0;
+      }
+
+      ctx.save();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '800 ' + Math.min(22, Math.max(16, Math.floor(w * 0.044))) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('CHỌN MÀN CHƠI', w * 0.5, top + 23, w - 180);
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = '800 14px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('★ ' + totalStars + '/90', w - layout.safeRight - 6, top + 23);
+      ctx.restore();
+
+      const cols = isWide ? 6 : 5;
+      const rows = isWide ? 5 : 6;
+      const gridTop = top + headerH + 10;
+      const availW = w - layout.safeLeft - layout.safeRight - 16;
+      const availH = h - gridTop - layout.safeBottom - 12;
+      const gap = Math.max(6, Math.min(14, Math.floor(Math.min(availW, availH) * 0.025)));
+      const cellW = Math.min(96, Math.floor((availW - gap * (cols - 1)) / cols));
+      const cellH = Math.min(84, Math.floor((availH - gap * (rows - 1)) / rows));
+      const totalGridW = cellW * cols + gap * (cols - 1);
+      const totalGridH = cellH * rows + gap * (rows - 1);
+      const startX = (w - totalGridW) * 0.5;
+      const startY = gridTop + (availH - totalGridH) * 0.5;
+
+      for (let i = 0; i < TOTAL_LEVELS; i++) {
+        const lv = i + 1;
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const x = startX + col * (cellW + gap);
+        const y = startY + row * (cellH + gap);
+
+        const unlocked = lv <= savedData.unlockedLevel;
+        const stars = savedData.levelStars[String(lv)] || 0;
+        const isFrontier = lv === savedData.unlockedLevel;
+        const isFocused = state.focusIndex === i;
+        const id = 'lvl_' + lv;
+
+        registerButton(id, x, y, cellW, cellH, function () {
+          if (!unlocked) {
+            playLockedClank();
+            return;
+          }
+          playButtonClick();
+          startLevel(lv);
+        }, !unlocked);
+
+        const hovered = unlocked && state.hoverBtnId === id;
+        ctx.save();
+        roundRectPath(x, y, cellW, cellH, 12);
+        if (!unlocked) {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        } else if (isFrontier) {
+          ctx.fillStyle = hovered ? 'rgba(14, 165, 233, 0.4)' : 'rgba(14, 165, 233, 0.25)';
+        } else {
+          ctx.fillStyle = hovered ? 'rgba(30, 58, 95, 0.9)' : 'rgba(15, 34, 58, 0.85)';
+        }
+        ctx.fill();
+
+        ctx.lineWidth = isFocused ? 2.5 : (isFrontier ? 2 : 1.3);
+        ctx.strokeStyle = isFocused
+          ? '#fde047'
+          : (!unlocked
+              ? 'rgba(71, 85, 105, 0.35)'
+              : (lv >= 15
+                  ? 'rgba(245, 158, 11, 0.65)'
+                  : (isFrontier ? '#38bdf8' : 'rgba(56, 189, 248, 0.35)')));
+        ctx.stroke();
+
+        ctx.fillStyle = unlocked ? '#f8fafc' : '#64748b';
+        ctx.font = '800 ' + Math.max(14, Math.min(22, Math.floor(cellH * 0.34))) + 'px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(lv), x + cellW * 0.5, y + cellH * 0.36);
+
+        if (unlocked) {
+          const starR = Math.max(4.5, Math.min(8, cellW * 0.092));
+          const starGap = starR * 2.35;
+          for (let s = 0; s < 3; s++) {
+            drawStarShape(
+              x + cellW * 0.5 + (s - 1) * starGap,
+              y + cellH * 0.73,
+              starR,
+              starR * 0.45,
+              s < stars,
+              false
+            );
+          }
+        } else {
+          ctx.fillStyle = '#475569';
+          ctx.font = '700 10px sans-serif';
+          ctx.fillText('KHÓA', x + cellW * 0.5, y + cellH * 0.73);
+        }
+
+        if (lv >= 15 && unlocked) {
+          ctx.fillStyle = '#f59e0b';
+          ctx.beginPath();
+          ctx.arc(x + cellW - 8, y + 8, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawPlayScreen() {
+      const w = layout.w;
+      const h = layout.h;
+      const ld = state.levelData;
+      if (!ld) return;
+
+      const isLandscape = w > h * 1.25;
+      const top = layout.safeTop;
+      const btnSz = 42;
+
+      if (isLandscape) {
+        const panelW = Math.min(236, Math.max(176, Math.floor(w * 0.25)));
+        const panelX = layout.safeLeft;
+        const panelY = top;
+        const panelH = h - top - layout.safeBottom;
+
+        const iconGap = 8;
+        drawButton('hud_pause', panelX, panelY, btnSz, btnSz, null, 'secondary', false, false, 'pause');
+        layout.buttons[layout.buttons.length - 1].onClick = openManualPause;
+
+        drawButton('hud_restart', panelX + btnSz + iconGap, panelY, btnSz, btnSz, null, 'secondary', false, false, 'restart');
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          startLevel(state.currentLevel);
+        };
+
+        const soundIcon = isAudioEffective() ? 'soundOn' : 'soundOff';
+        drawButton('hud_sound', panelX + (btnSz + iconGap) * 2, panelY, btnSz, btnSz, null, 'secondary', false, false, soundIcon);
+        layout.buttons[layout.buttons.length - 1].onClick = toggleSoundInPlay;
+
+        const infoY = panelY + btnSz + 12;
+        const cardH = Math.min(58, Math.max(46, Math.floor((panelH - btnSz - 36) / 3)));
+        const cardGap = 8;
+        const targetSub = ld.numTargets > 1
+          ? ('Đích: ' + ld.wateredTargets + '/' + ld.numTargets)
+          : (ld.lockedCount > 0 ? 'Khóa vít: ' + ld.lockedCount : '');
+        drawHudStatCard(panelX, infoY, panelW, cardH, 'MÀN CHƠI', state.currentLevel + ' / ' + TOTAL_LEVELS, targetSub);
+        drawHudStatCard(panelX, infoY + cardH + cardGap, panelW, cardH, 'LƯỢT XOAY', String(state.moves), 'Chuẩn 3★: ≤ ' + ld.parMoves);
+        drawHudStatCard(panelX, infoY + (cardH + cardGap) * 2, panelW, cardH, 'TỔNG ĐIỂM', String(state.totalScore), 'Kỷ lục: ' + savedData.highScore);
+
+        const availW = w - (panelX + panelW + 16) - layout.safeRight;
+        const availH = panelH - 12;
+        const bSize = Math.max(160, Math.floor(Math.min(availW, availH)));
+        layout.boardSize = bSize;
+        layout.boardX = panelX + panelW + 16 + Math.floor((availW - bSize) * 0.5);
+        layout.boardY = top + Math.floor((availH - bSize) * 0.5);
+      } else {
+        const hudX = layout.safeLeft;
+        const hudW = w - layout.safeLeft - layout.safeRight;
+        const row1Y = top;
+
+        drawButton('hud_pause', hudX, row1Y, btnSz, btnSz, null, 'secondary', false, false, 'pause');
+        layout.buttons[layout.buttons.length - 1].onClick = openManualPause;
+
+        drawButton('hud_restart', hudX + btnSz + 8, row1Y, btnSz, btnSz, null, 'secondary', false, false, 'restart');
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          startLevel(state.currentLevel);
+        };
+
+        const soundIcon = isAudioEffective() ? 'soundOn' : 'soundOff';
+        drawButton('hud_sound', hudX + hudW - btnSz, row1Y, btnSz, btnSz, null, 'secondary', false, false, soundIcon);
+        layout.buttons[layout.buttons.length - 1].onClick = toggleSoundInPlay;
+
+        // Safe gap centered strictly between left buttons and right sound button
+        const gapLeft = hudX + btnSz * 2 + 16;
+        const gapRight = hudX + hudW - btnSz - 8;
+        const gapMid = (gapLeft + gapRight) * 0.5;
+        const gapMaxW = Math.max(60, gapRight - gapLeft);
+
+        ctx.save();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '800 17px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('MÀN ' + state.currentLevel + '/' + TOTAL_LEVELS, gapMid, row1Y + 13, gapMaxW);
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = '600 12px sans-serif';
+        ctx.fillText('Điểm: ' + state.totalScore + ' • Kỷ lục: ' + savedData.highScore, gapMid, row1Y + 32, gapMaxW);
+        ctx.restore();
+
+        const row2Y = row1Y + btnSz + 10;
+        const pillH = 38;
+        roundRectPath(hudX, row2Y, hudW, pillH, 10);
+        ctx.fillStyle = 'rgba(15, 34, 58, 0.85)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.textBaseline = 'middle';
+        ctx.font = '700 13px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText('Lượt xoay: ' + state.moves, hudX + 14, row2Y + pillH * 0.5);
+
+        if (ld.numTargets > 1) {
+          ctx.textAlign = 'center';
+          ctx.fillStyle = ld.wateredTargets === ld.numTargets ? '#34d399' : '#38bdf8';
+          ctx.fillText('Đích: ' + ld.wateredTargets + '/' + ld.numTargets, hudX + hudW * 0.52, row2Y + pillH * 0.5);
+        }
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = state.moves <= ld.parMoves ? '#34d399' : '#fbbf24';
+        ctx.fillText('Chuẩn 3★: ≤ ' + ld.parMoves, hudX + hudW - 14, row2Y + pillH * 0.5);
+        ctx.restore();
+
+        const boardTop = row2Y + pillH + 12;
+        const hintH = 24;
+        const availW = hudW;
+        const availH = h - boardTop - layout.safeBottom - hintH;
+        const bSize = Math.max(160, Math.floor(Math.min(availW, availH)));
+        layout.boardSize = bSize;
+        layout.boardX = Math.floor((w - bSize) * 0.5);
+        layout.boardY = boardTop + Math.floor((availH - bSize) * 0.5);
+
+        ctx.save();
+        ctx.fillStyle = '#64748b';
+        ctx.font = '600 11px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const tip = ld.lockedCount > 0
+          ? 'Ống có 4 đinh vít bị khóa cố định • Chạm ống để xoay'
+          : 'Chạm vào ống để xoay 90° nối dòng nước về ĐÍCH';
+        ctx.fillText(tip, w * 0.5, h - layout.safeBottom - 9, hudW);
+        ctx.restore();
+      }
+
+      // Draw Board
+      const bx = layout.boardX;
+      const by = layout.boardY;
+      const bs = layout.boardSize;
+      const pad = Math.max(8, Math.floor(bs * 0.025));
+      const innerSize = bs - pad * 2;
+      const tileSize = innerSize / ld.size;
+      layout.tileSize = tileSize;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+      ctx.shadowBlur = 22;
+      roundRectPath(bx, by, bs, bs, 18);
+      ctx.fillStyle = '#0c1c31';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.38)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      for (let y = 0; y < ld.size; y++) {
+        for (let x = 0; x < ld.size; x++) {
+          const tx = bx + pad + x * tileSize;
+          const ty = by + pad + y * tileSize;
+          const gap = Math.max(2, tileSize * 0.04);
+          roundRectPath(tx + gap * 0.5, ty + gap * 0.5, tileSize - gap, tileSize - gap, Math.max(6, tileSize * 0.1));
+          ctx.fillStyle = '#091525';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.09)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+
+      for (let y = 0; y < ld.size; y++) {
+        for (let x = 0; x < ld.size; x++) {
+          const tile = ld.grid[y][x];
+          const cx = bx + pad + (x + 0.5) * tileSize;
+          const cy = by + pad + (y + 0.5) * tileSize;
+
+          if (tile.type === 'BLOCK') {
+            drawBlockTile(tileSize, cx, cy);
+          } else if (tile.type === 'SOURCE') {
+            drawSourceTile(tile, tileSize, cx, cy);
+          } else if (tile.type === 'TARGET') {
+            drawTargetTile(tile, tileSize, cx, cy);
+          } else if (tile.type !== 'EMPTY') {
+            drawPipeGeometry(tile, tileSize, cx, cy);
+          }
+        }
+      }
+
+      // Draw water splash droplet bursts
+      for (let i = 0; i < state.waterSplashes.length; i++) {
+        const sp = state.waterSplashes[i];
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, sp.life * 2.5));
+        ctx.fillStyle = '#67e8f9';
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (state.overlay === null && !state.levelWon) {
+        const fx = state.hoverTileX >= 0 ? state.hoverTileX : state.cursorX;
+        const fy = state.hoverTileY >= 0 ? state.hoverTileY : state.cursorY;
+        if (fx >= 0 && fy >= 0 && fx < ld.size && fy < ld.size) {
+          const rx = bx + pad + fx * tileSize + 2;
+          const ry = by + pad + fy * tileSize + 2;
+          const rs = tileSize - 4;
+          const pulse = 0.65 + 0.35 * Math.sin(state.time * 6);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(56, 189, 248, ' + pulse.toFixed(2) + ')';
+          ctx.lineWidth = 2.4;
+          const corner = Math.max(7, rs * 0.22);
+          ctx.beginPath();
+          ctx.moveTo(rx, ry + corner); ctx.lineTo(rx, ry); ctx.lineTo(rx + corner, ry);
+          ctx.moveTo(rx + rs - corner, ry); ctx.lineTo(rx + rs, ry); ctx.lineTo(rx + rs, ry + corner);
+          ctx.moveTo(rx + rs, ry + rs - corner); ctx.lineTo(rx + rs, ry + rs); ctx.lineTo(rx + rs - corner, ry + rs);
+          ctx.moveTo(rx + corner, ry + rs); ctx.lineTo(rx, ry + rs); ctx.lineTo(rx, ry + rs - corner);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      ctx.restore();
+
+      if (state.toastTimer > 0 && state.toastText) {
+        ctx.save();
+        const alpha = Math.min(1, state.toastTimer * 2);
+        ctx.globalAlpha = alpha;
+        ctx.font = '700 13px sans-serif';
+        const tw = Math.min(w - 32, ctx.measureText(state.toastText).width + 36);
+        const tx = (w - tw) * 0.5;
+        const ty = layout.boardY + 12;
+        roundRectPath(tx, ty, tw, 34, 17);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fill();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(state.toastText, w * 0.5, ty + 17, tw - 16);
+        ctx.restore();
+      }
+    }
+
+    function drawHudStatCard(x, y, w, h, label, value, sub) {
+      ctx.save();
+      roundRectPath(x, y, w, h, 12);
+      ctx.fillStyle = 'rgba(15, 34, 58, 0.85)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 10px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, x + 12, y + h * 0.28);
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '800 16px sans-serif';
+      ctx.fillText(value, x + 12, y + h * 0.67);
+
+      if (sub) {
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = '600 11px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(sub, x + w - 12, y + h * 0.67, w * 0.56);
+      }
+      ctx.restore();
+    }
+
+    function drawConfetti() {
+      for (let i = 0; i < state.confetti.length; i++) {
+        const c = state.confetti[i];
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(c.rot);
+        ctx.globalAlpha = Math.max(0, Math.min(1, c.life));
+        ctx.fillStyle = c.color;
+        ctx.fillRect(-c.w * 0.5, -c.h * 0.5, c.w, c.h);
+        ctx.restore();
+      }
+    }
+
+    function drawWinOverlay() {
+      const w = layout.w;
+      const h = layout.h;
+      const isFinalLevel = state.currentLevel === TOTAL_LEVELS;
+      const usableH = h - layout.safeTop - layout.safeBottom;
+      const usableW = w - layout.safeLeft - layout.safeRight;
+      const isCompactLandscape = (w > h * 1.25 && usableH < 400);
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(5, 13, 24, 0.78)';
+      ctx.fillRect(0, 0, w, h);
+
+      const subMsg = isFinalLevel
+        ? 'CHÚC MỪNG! HOÀN THÀNH CẢ 30/30 MÀN!'
+        : 'HOÀN THÀNH MÀN ' + state.currentLevel + ' / ' + TOTAL_LEVELS;
+      const nextLabel = isFinalLevel ? 'CHƠI TỪ MÀN 1' : 'MÀN TIẾP THEO';
+
+      if (isCompactLandscape) {
+        const cardW = Math.min(600, usableW - 12);
+        const cardH = Math.min(285, usableH - 8);
+        const cardX = (w - cardW) * 0.5;
+        const cardY = layout.safeTop + (usableH - cardH) * 0.5;
+
+        roundRectPath(cardX, cardY, cardW, cardH, 20);
+        const cg = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+        cg.addColorStop(0, '#102642');
+        cg.addColorStop(1, '#09182c');
+        ctx.fillStyle = cg;
+        ctx.fill();
+        ctx.strokeStyle = isFinalLevel ? '#facc15' : '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        // Left side: KẾT THÚC + subtitle + 3 stars
+        const leftCx = cardX + cardW * 0.27;
+        ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.shadowColor = isFinalLevel ? 'rgba(250, 204, 21, 0.65)' : 'rgba(56, 189, 248, 0.65)';
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = isFinalLevel ? '#fde047' : '#ffffff';
+        ctx.fillText('KẾT THÚC', leftCx, cardY + cardH * 0.24);
+        ctx.shadowBlur = 0;
+
+        ctx.fillStyle = isFinalLevel ? '#fef08a' : '#7dd3fc';
+        ctx.font = '700 12px sans-serif';
+        ctx.fillText(subMsg, leftCx, cardY + cardH * 0.42, cardW * 0.46);
+
+        const starY = cardY + cardH * 0.68;
+        const starR = 23;
+        const starGap = starR * 2.45;
+        for (let s = 0; s < 3; s++) {
+          const threshold = s * 0.18;
+          const lit = s < state.lastStars && state.starAnimTimer >= threshold;
+          const popScale = lit ? Math.min(1, (state.starAnimTimer - threshold) * 5) : 1;
+          const sr = starR * (lit ? (0.75 + 0.25 * popScale) : 0.9);
+          drawStarShape(leftCx + (s - 1) * starGap, starY, sr, sr * 0.45, lit, true);
+        }
+
+        // Right side: score summary + 3 buttons
+        const rightX = cardX + cardW * 0.52;
+        const rightW = cardW * 0.43;
+        const boxY = cardY + 20;
+        const boxH = 88;
+
+        drawWinScoreBox(rightX, boxY, rightW, boxH);
+
+        const btnH = 42;
+        const btnY1 = boxY + boxH + 14;
+        drawButton('win_next', rightX, btnY1, rightW, btnH, nextLabel, 'success', state.focusIndex === 0, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          if (isFinalLevel) {
+            state.sessionLevelScores = {};
+            state.totalScore = 0;
+            startLevel(1);
+          } else {
+            startLevel(state.currentLevel + 1);
+          }
+        };
+
+        const halfW = (rightW - 10) * 0.5;
+        const btnY2 = btnY1 + btnH + 10;
+        drawButton('win_replay', rightX, btnY2, halfW, btnH, 'CHƠI LẠI', 'primary', state.focusIndex === 1, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          startLevel(state.currentLevel);
+        };
+
+        drawButton('win_menu', rightX + halfW + 10, btnY2, halfW, btnH, 'MENU', 'secondary', state.focusIndex === 2, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          state.overlay = null;
+          state.screen = 'menu';
+          state.focusIndex = 0;
+        };
+
+        ctx.restore();
+        return;
+      }
+
+      const cardW = Math.min(420, usableW - 12);
+      const cardH = Math.min(usableH - 8, 445);
+      const cardX = (w - cardW) * 0.5;
+      const cardY = layout.safeTop + (usableH - cardH) * 0.5;
+
+      roundRectPath(cardX, cardY, cardW, cardH, 22);
+      const cg = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+      cg.addColorStop(0, '#102642');
+      cg.addColorStop(1, '#09182c');
+      ctx.fillStyle = cg;
+      ctx.fill();
+      ctx.strokeStyle = isFinalLevel ? '#facc15' : '#38bdf8';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      const titleSize = Math.max(28, Math.min(38, Math.floor(cardW * 0.095)));
+      ctx.font = '900 ' + titleSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = isFinalLevel ? 'rgba(250, 204, 21, 0.65)' : 'rgba(56, 189, 248, 0.65)';
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = isFinalLevel ? '#fde047' : '#ffffff';
+      ctx.fillText('KẾT THÚC', w * 0.5, cardY + cardH * 0.13);
+      ctx.shadowBlur = 0;
+
+      ctx.fillStyle = isFinalLevel ? '#fef08a' : '#7dd3fc';
+      ctx.font = '700 ' + Math.max(12, Math.floor(cardW * 0.035)) + 'px sans-serif';
+      ctx.fillText(subMsg, w * 0.5, cardY + cardH * 0.22, cardW - 28);
+
+      const starY = cardY + cardH * 0.34;
+      const starR = Math.min(25, cardW * 0.065);
+      const starGap = starR * 2.55;
+      for (let s = 0; s < 3; s++) {
+        const threshold = s * 0.18;
+        const lit = s < state.lastStars && state.starAnimTimer >= threshold;
+        const popScale = lit ? Math.min(1, (state.starAnimTimer - threshold) * 5) : 1;
+        const sr = starR * (lit ? (0.75 + 0.25 * popScale) : 0.9);
+        drawStarShape(w * 0.5 + (s - 1) * starGap, starY, sr, sr * 0.45, lit, true);
+      }
+
+      const boxX = cardX + 24;
+      const boxY = cardY + cardH * 0.44;
+      const boxW = cardW - 48;
+      const boxH = Math.min(92, cardH * 0.22);
+      drawWinScoreBox(boxX, boxY, boxW, boxH);
+
+      const btnW = cardW - 48;
+      const btnH = Math.min(44, Math.max(35, Math.floor(cardH * 0.098)));
+      const btnGap = 8;
+      const btnY1 = boxY + boxH + 14;
+
+      drawButton('win_next', boxX, btnY1, btnW, btnH, nextLabel, 'success', state.focusIndex === 0, false);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        if (isFinalLevel) {
+          state.sessionLevelScores = {};
+          state.totalScore = 0;
+          startLevel(1);
+        } else {
+          startLevel(state.currentLevel + 1);
+        }
+      };
+
+      const halfW = (btnW - 10) * 0.5;
+      const btnY2 = btnY1 + btnH + btnGap;
+      drawButton('win_replay', boxX, btnY2, halfW, btnH, 'CHƠI LẠI', 'primary', state.focusIndex === 1, false);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        startLevel(state.currentLevel);
+      };
+
+      drawButton('win_menu', boxX + halfW + 10, btnY2, halfW, btnH, 'MENU', 'secondary', state.focusIndex === 2, false);
+      layout.buttons[layout.buttons.length - 1].onClick = function () {
+        playButtonClick();
+        state.overlay = null;
+        state.screen = 'menu';
+        state.focusIndex = 0;
+      };
+
+      ctx.restore();
+    }
+
+    function drawWinScoreBox(x, y, w, h) {
+      roundRectPath(x, y, w, h, 14);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.font = '600 12px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText('Điểm thưởng màn:', x + 14, y + h * 0.25);
+      ctx.fillText('Tổng điểm:', x + 14, y + h * 0.53);
+      ctx.fillText('Kỷ lục:', x + 14, y + h * 0.81);
+
+      ctx.textAlign = 'right';
+      ctx.font = '800 13px sans-serif';
+      ctx.fillStyle = '#34d399';
+      ctx.fillText('+' + state.lastLevelScore, x + w - 14, y + h * 0.25);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(String(state.totalScore), x + w - 14, y + h * 0.53);
+      ctx.fillStyle = '#fde047';
+      ctx.fillText(
+        state.isNewHighScore ? (savedData.highScore + ' (MỚI!)') : String(savedData.highScore),
+        x + w - 14,
+        y + h * 0.81
+      );
+    }
+
+    function drawPauseOverlay() {
+      const w = layout.w;
+      const h = layout.h;
+      const usableH = h - layout.safeTop - layout.safeBottom;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(4, 10, 20, 0.84)';
+      ctx.fillRect(0, 0, w, h);
+
+      const cardW = Math.min(360, w - layout.safeLeft - layout.safeRight - 16);
+      const maxH = usableH - 12;
+      const cardH = isSystemPaused ? Math.min(190, maxH) : Math.min(295, maxH);
+      const cardX = (w - cardW) * 0.5;
+      const cardY = layout.safeTop + (usableH - cardH) * 0.5;
+
+      roundRectPath(cardX, cardY, cardW, cardH, 20);
+      ctx.fillStyle = '#0f233c';
+      ctx.fill();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 ' + Math.min(32, Math.floor(cardH * 0.16)) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('TẠM DỪNG', w * 0.5, cardY + (isSystemPaused ? cardH * 0.36 : cardH * 0.17));
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 13px sans-serif';
+      const subText = isSystemPaused
+        ? 'Trò chơi đang tạm dừng...'
+        : (state.screen === 'play' ? 'Màn ' + state.currentLevel + ' / ' + TOTAL_LEVELS : 'Xoay Ống Dẫn Nước');
+      ctx.fillText(subText, w * 0.5, cardY + (isSystemPaused ? cardH * 0.64 : cardH * 0.3));
+
+      if (!isSystemPaused) {
+        const btnW = cardW - 44;
+        const availBtnH = cardH * 0.58;
+        const gap = Math.max(6, Math.floor(availBtnH * 0.06));
+        const btnH = Math.min(44, Math.max(32, Math.floor((availBtnH - gap * 2) / 3)));
+        const bx = cardX + 22;
+        const by = cardY + cardH * 0.38;
+
+        drawButton('pause_resume', bx, by, btnW, btnH, 'TIẾP TỤC', 'primary', state.focusIndex === 0, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          state.overlay = null;
+        };
+
+        drawButton('pause_restart', bx, by + btnH + gap, btnW, btnH, 'CHƠI LẠI', 'secondary', state.focusIndex === 1, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          startLevel(state.currentLevel);
+        };
+
+        drawButton('pause_menu', bx, by + (btnH + gap) * 2, btnW, btnH, 'MENU CHÍNH', 'secondary', state.focusIndex === 2, false);
+        layout.buttons[layout.buttons.length - 1].onClick = function () {
+          playButtonClick();
+          state.overlay = null;
+          state.screen = 'menu';
+          state.focusIndex = 0;
+        };
+      }
+
+      ctx.restore();
+    }
+
+    function openManualPause() {
+      if (isSystemPaused || state.levelWon) return;
+      playButtonClick();
+      state.overlay = 'pause';
+      state.focusIndex = 0;
+    }
+
+    function toggleSoundInPlay() {
+      savedData.soundEnabled = !savedData.soundEnabled;
+      syncAudioState();
+      playButtonClick();
+      saveData();
+    }
+
+    // =========================================================================
+    // 7. UPDATE & RENDER LOOP
+    // =========================================================================
+    function update(dt) {
+      state.time += dt;
+      state.flowPhase += dt;
+      state.turbineAngle += dt * 2.4;
+
+      for (let i = 0; i < state.bgBubbles.length; i++) {
+        const b = state.bgBubbles[i];
+        b.y -= b.speed * dt;
+        if (b.y < -0.05) {
+          b.y = 1.05;
+          b.x = Math.random();
+        }
+      }
+
+      if (state.toastTimer > 0) {
+        state.toastTimer = Math.max(0, state.toastTimer - dt);
+      }
+
+      // Water droplet bursts
+      for (let i = state.waterSplashes.length - 1; i >= 0; i--) {
+        const sp = state.waterSplashes[i];
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.life -= dt;
+        if (sp.life <= 0) state.waterSplashes.splice(i, 1);
+      }
+
+      if (state.screen === 'play' && state.levelData && state.overlay !== 'pause') {
+        const grid = state.levelData.grid;
+        const size = state.levelData.size;
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const t = grid[y][x];
+            if (t.rotTimer < 1) {
+              t.rotTimer = Math.min(1, t.rotTimer + dt / t.rotDuration);
+              const ease = 1 - Math.pow(1 - t.rotTimer, 3);
+              t.visualAngle = t.startAngle + (t.targetAngle - t.startAngle) * ease;
+            } else {
+              t.visualAngle = t.targetAngle;
+            }
+
+            if (t.lockedShake > 0) {
+              t.lockedShake = Math.max(0, t.lockedShake - dt);
+            }
+
+            if (t.water) {
+              if (t.waterDelay > 0) {
+                t.waterDelay = Math.max(0, t.waterDelay - dt);
+              } else {
+                t.waterProgress = Math.min(1, t.waterProgress + dt * 6.8);
+              }
+              if (t.type === 'TARGET' && t.waterProgress >= 0.45) {
+                t.tankFill = Math.min(0.92, t.tankFill + dt * 1.65);
+              }
+            } else {
+              t.waterProgress = Math.max(0, t.waterProgress - dt * 9.5);
+              if (t.type === 'TARGET') {
+                t.tankFill = Math.max(0, t.tankFill - dt * 2.0);
+              }
+            }
+          }
+        }
+
+        if (state.levelWon && state.overlay === null) {
+          state.winDelayTimer -= dt;
+          if (state.winDelayTimer <= 0) {
+            state.overlay = 'win';
+            state.focusIndex = 0;
+            state.starAnimTimer = 0;
+          }
+        }
+      }
+
+      if (state.overlay === 'win') {
+        state.starAnimTimer += dt;
+        for (let s = 0; s < state.lastStars; s++) {
+          if (!state.starsPlayedSound[s] && state.starAnimTimer >= s * 0.18) {
+            state.starsPlayedSound[s] = true;
+            playStarSound(s);
+          }
+        }
+      }
+
+      for (let i = state.confetti.length - 1; i >= 0; i--) {
+        const c = state.confetti[i];
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        c.vy += 420 * dt;
+        c.vx *= (1 - 0.8 * dt);
+        c.rot += c.vrot * dt;
+        c.life -= dt;
+        if (c.life <= 0) {
+          state.confetti.splice(i, 1);
+        }
+      }
+    }
+
+    function render() {
+      ctx.setTransform(layout.dpr, 0, 0, layout.dpr, 0, 0);
+      layout.buttons = [];
+
+      drawBackground();
+
+      if (state.screen === 'menu') {
+        drawMenuScreen();
+      } else if (state.screen === 'levels') {
+        drawLevelsScreen();
+      } else if (state.screen === 'play') {
+        drawPlayScreen();
+      }
+
+      if (state.confetti.length > 0) {
+        drawConfetti();
+      }
+
+      if (state.overlay === 'win') {
+        drawWinOverlay();
+      }
+
+      if (isSystemPaused || state.overlay === 'pause') {
+        drawPauseOverlay();
+      }
+    }
+
+    // =========================================================================
+    // 8. POINTER & KEYBOARD INPUT HANDLERS
+    // =========================================================================
+    function getCanvasPos(ev) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: ev.clientX - rect.left,
+        y: ev.clientY - rect.top
+      };
+    }
+
+    function findButtonAt(px, py) {
+      for (let i = layout.buttons.length - 1; i >= 0; i--) {
+        const b = layout.buttons[i];
+        if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
+          return b;
+        }
+      }
+      return null;
+    }
+
+    function getTileAtPos(px, py) {
+      const ld = state.levelData;
+      if (!ld) return null;
+      const pad = Math.max(8, Math.floor(layout.boardSize * 0.025));
+      const rx = px - (layout.boardX + pad);
+      const ry = py - (layout.boardY + pad);
+      const inner = layout.boardSize - pad * 2;
+      if (rx < 0 || ry < 0 || rx >= inner || ry >= inner) return null;
+      const gx = Math.floor(rx / layout.tileSize);
+      const gy = Math.floor(ry / layout.tileSize);
+      if (gx >= 0 && gy >= 0 && gx < ld.size && gy < ld.size) {
+        return { x: gx, y: gy };
+      }
+      return null;
+    }
+
+    canvas.addEventListener('pointerdown', function (ev) {
+      if (isSystemPaused || !isReady) return;
+      unlockAudioOnGesture();
+      const pos = getCanvasPos(ev);
+
+      const btn = findButtonAt(pos.x, pos.y);
+      if (btn && !btn.disabled) {
+        state.pressedBtnId = btn.id;
+        state.hoverBtnId = btn.id;
+        return;
+      }
+
+      if (state.screen === 'play' && state.overlay === null && !state.levelWon) {
+        const tileCoord = getTileAtPos(pos.x, pos.y);
+        if (tileCoord) {
+          state.hoverTileX = tileCoord.x;
+          state.hoverTileY = tileCoord.y;
+          rotateTileAt(tileCoord.x, tileCoord.y);
+        }
+      }
+    });
+
+    canvas.addEventListener('pointermove', function (ev) {
+      if (isSystemPaused || !isReady) return;
+      const pos = getCanvasPos(ev);
+      const btn = findButtonAt(pos.x, pos.y);
+      state.hoverBtnId = (btn && !btn.disabled) ? btn.id : null;
+
+      if (state.screen === 'play' && state.overlay === null && !state.levelWon) {
+        const tileCoord = getTileAtPos(pos.x, pos.y);
+        if (tileCoord) {
+          state.hoverTileX = tileCoord.x;
+          state.hoverTileY = tileCoord.y;
+        } else {
+          state.hoverTileX = -1;
+          state.hoverTileY = -1;
+        }
+      }
+    });
+
+    canvas.addEventListener('pointerup', function (ev) {
+      if (isSystemPaused || !isReady) {
+        state.pressedBtnId = null;
+        return;
+      }
+      const pos = getCanvasPos(ev);
+      const pressedId = state.pressedBtnId;
+      state.pressedBtnId = null;
+      if (!pressedId) return;
+
+      const btn = findButtonAt(pos.x, pos.y);
+      if (btn && btn.id === pressedId && !btn.disabled && typeof btn.onClick === 'function') {
+        btn.onClick();
+      }
+    });
+
+    canvas.addEventListener('pointercancel', function () {
+      state.pressedBtnId = null;
+      state.hoverBtnId = null;
+    });
+
+    function triggerFocusedButton(btnId) {
+      for (let i = 0; i < layout.buttons.length; i++) {
+        const b = layout.buttons[i];
+        if (b.id === btnId && !b.disabled && typeof b.onClick === 'function') {
+          b.onClick();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    window.addEventListener('keydown', function (ev) {
+      if (isSystemPaused || !isReady) return;
+      unlockAudioOnGesture();
+
+      const key = ev.key;
+      const lower = key.toLowerCase();
+
+      if (
+        key === 'ArrowUp' || key === 'ArrowDown' ||
+        key === 'ArrowLeft' || key === 'ArrowRight' ||
+        key === ' '
+      ) {
+        ev.preventDefault();
+      }
+
+      if (lower === 'm') {
+        toggleSoundInPlay();
+        return;
+      }
+
+      if (state.overlay === 'win') {
+        if (key === 'ArrowUp' || lower === 'w' || key === 'ArrowDown' || lower === 's') {
+          state.focusIndex = state.focusIndex === 0 ? 1 : 0;
+        } else if (key === 'ArrowLeft' || lower === 'a') {
+          state.focusIndex = state.focusIndex === 2 ? 1 : 0;
+        } else if (key === 'ArrowRight' || lower === 'd') {
+          state.focusIndex = state.focusIndex === 1 ? 2 : (state.focusIndex === 0 ? 1 : 2);
+        } else if (key === 'Enter' || key === ' ') {
+          const ids = ['win_next', 'win_replay', 'win_menu'];
+          triggerFocusedButton(ids[state.focusIndex] || 'win_next');
+        } else if (key === 'Escape') {
+          triggerFocusedButton('win_menu');
+        }
+        return;
+      }
+
+      if (state.overlay === 'pause') {
+        if (key === 'ArrowUp' || lower === 'w') {
+          state.focusIndex = (state.focusIndex + 2) % 3;
+        } else if (key === 'ArrowDown' || lower === 's') {
+          state.focusIndex = (state.focusIndex + 1) % 3;
+        } else if (key === 'Enter' || key === ' ') {
+          const ids = ['pause_resume', 'pause_restart', 'pause_menu'];
+          triggerFocusedButton(ids[state.focusIndex] || 'pause_resume');
+        } else if (key === 'Escape') {
+          state.overlay = null;
+          playButtonClick();
+        }
+        return;
+      }
+
+      if (state.screen === 'menu') {
+        if (key === 'ArrowUp' || lower === 'w') {
+          state.focusIndex = (state.focusIndex + 2) % 3;
+        } else if (key === 'ArrowDown' || lower === 's') {
+          state.focusIndex = (state.focusIndex + 1) % 3;
+        } else if (key === 'Enter' || key === ' ') {
+          const ids = ['menu_play', 'menu_levels', 'menu_sound'];
+          triggerFocusedButton(ids[state.focusIndex] || 'menu_play');
+        }
+        return;
+      }
+
+      if (state.screen === 'levels') {
+        const isWide = layout.w > layout.h * 1.15;
+        const cols = isWide ? 6 : 5;
+        if (key === 'Escape') {
+          triggerFocusedButton('lvl_back');
+          return;
+        }
+        if (state.focusIndex === 30) {
+          if (key === 'ArrowDown' || lower === 's' || key === 'ArrowRight' || lower === 'd') {
+            state.focusIndex = 0;
+          } else if (key === 'Enter' || key === ' ') {
+            triggerFocusedButton('lvl_back');
+          }
+          return;
+        }
+        if (key === 'ArrowLeft' || lower === 'a') {
+          state.focusIndex = state.focusIndex > 0 ? state.focusIndex - 1 : 0;
+        } else if (key === 'ArrowRight' || lower === 'd') {
+          state.focusIndex = state.focusIndex < TOTAL_LEVELS - 1 ? state.focusIndex + 1 : TOTAL_LEVELS - 1;
+        } else if (key === 'ArrowUp' || lower === 'w') {
+          if (state.focusIndex - cols < 0) state.focusIndex = 30;
+          else state.focusIndex -= cols;
+        } else if (key === 'ArrowDown' || lower === 's') {
+          if (state.focusIndex + cols < TOTAL_LEVELS) state.focusIndex += cols;
+        } else if (key === 'Enter' || key === ' ') {
+          triggerFocusedButton('lvl_' + (state.focusIndex + 1));
+        }
+        return;
+      }
+
+      if (state.screen === 'play' && state.levelData) {
+        const size = state.levelData.size;
+        state.hoverTileX = -1;
+        state.hoverTileY = -1;
+
+        if (key === 'ArrowLeft' || lower === 'a') {
+          state.cursorX = (state.cursorX - 1 + size) % size;
+        } else if (key === 'ArrowRight' || lower === 'd') {
+          state.cursorX = (state.cursorX + 1) % size;
+        } else if (key === 'ArrowUp' || lower === 'w') {
+          state.cursorY = (state.cursorY - 1 + size) % size;
+        } else if (key === 'ArrowDown' || lower === 's') {
+          state.cursorY = (state.cursorY + 1) % size;
+        } else if (key === ' ' || key === 'Enter') {
+          rotateTileAt(state.cursorX, state.cursorY);
+        } else if (lower === 'r') {
+          playButtonClick();
+          startLevel(state.currentLevel);
+        } else if (key === 'Escape') {
+          openManualPause();
+        }
+      }
+    });
+
+    // =========================================================================
+    // 9. MAIN LOOP, PLAYABLES LIFECYCLE & BOOT SEQUENCE
+    // =========================================================================
+    let rafId = null;
+    let lastTime = performance.now();
+
+    function loop(now) {
+      if (isSystemPaused) {
+        rafId = null;
+        return;
+      }
+      const rawDt = (now - lastTime) * 0.001;
+      lastTime = now;
+      const dt = Math.min(0.05, Math.max(0, rawDt));
+
+      update(dt);
+      render();
+
+      if (!isSystemPaused) {
+        rafId = requestAnimationFrame(loop);
+      } else {
+        rafId = null;
+      }
+    }
+
+    function handleSystemPause() {
+      if (isSystemPaused) return;
+      isSystemPaused = true;
+      state.pressedBtnId = null;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (audioCtx && audioCtx.state !== 'closed' && typeof audioCtx.suspend === 'function') {
+        audioCtx.suspend().catch(function () {});
+      }
+      render();
+    }
+
+    function handleSystemResume() {
+      if (!isSystemPaused) return;
+      isSystemPaused = false;
+      lastTime = performance.now();
+      syncAudioState();
+      if (rafId === null) {
+        rafId = requestAnimationFrame(loop);
+      }
+    }
+
+    function handleAudioEnabledChange(enabled) {
+      systemAudioEnabled = Boolean(enabled);
+      syncAudioState();
+    }
+
+    function registerPlayablesHooks() {
+      if (!isPlayables || !ytgame.system) return;
+      try {
+        if (typeof ytgame.system.isAudioEnabled === 'function') {
+          systemAudioEnabled = Boolean(ytgame.system.isAudioEnabled());
+        }
+        if (typeof ytgame.system.onAudioEnabledChange === 'function') {
+          ytgame.system.onAudioEnabledChange(handleAudioEnabledChange);
+        }
+        if (typeof ytgame.system.onPause === 'function') {
+          ytgame.system.onPause(handleSystemPause);
+        }
+        if (typeof ytgame.system.onResume === 'function') {
+          ytgame.system.onResume(handleSystemResume);
+        }
+      } catch (err) {}
+    }
+
+    window.addEventListener('resize', function () {
+      resizeCanvas();
+      if (isSystemPaused) {
+        render();
+      }
+    });
+
+    window.addEventListener('orientationchange', function () {
+      resizeCanvas();
+      if (isSystemPaused) {
+        render();
+      }
+    });
+
+    async function boot() {
+      resizeCanvas();
+      registerPlayablesHooks();
+      initAudioContext();
+      syncAudioState();
+
+      // Step 1: Paint first frame (Main Menu) synchronously
+      render();
+
+      // Confirm 2 requestAnimationFrame ticks before firstFrameReady
+      await new Promise(function (resolve) {
+        requestAnimationFrame(function () {
+          requestAnimationFrame(resolve);
+        });
+      });
+
+      if (isPlayables && ytgame.game && typeof ytgame.game.firstFrameReady === 'function') {
+        try {
+          ytgame.game.firstFrameReady();
+        } catch (err) {}
+      }
+
+      lastTime = performance.now();
+      if (!isSystemPaused && rafId === null) {
+        rafId = requestAnimationFrame(loop);
+      }
+
+      // Step 2: Load player data safely, then call gameReady once Menu is interactive
+      await loadData();
+      syncAudioState();
+      isReady = true;
+
+      if (isPlayables && ytgame.game && typeof ytgame.game.gameReady === 'function') {
+        try {
+          ytgame.game.gameReady();
+        } catch (err) {}
+      }
+    }
+
+    boot();
+  })();
+  </script>
+</body>
+</html>
